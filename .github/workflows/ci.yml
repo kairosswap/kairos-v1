@@ -1,0 +1,39 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  build-and-test:
+    name: Build & Test (Foundry)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Install Foundry
+        uses: foundry-rs/foundry-toolchain@v1
+        with:
+          version: stable
+
+      - name: Verify manifest hashes
+        run: bash verify.sh
+
+      - name: Install dependencies
+        run: npm install
+
+      - name: Build
+        run: forge build
+
+      # Mirrors the monorepo's foundry-tests workflow: Dbg* suites are gas-scale experiments
+      # that exceed the block gas limit by design, not correctness tests.
+      - name: Test
+        run: forge test -vvv --no-match-contract "Dbg"

@@ -1,0 +1,8 @@
+node_modules/
+out/
+cache/
+cache-foundry/
+artifacts/
+typechain-types/
+.env
+.DS_Store

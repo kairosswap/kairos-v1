@@ -1,0 +1,5 @@
+@openzeppelin/contracts/=node_modules/@openzeppelin/contracts/
+@chainlink/=node_modules/@chainlink/
+@pythnetwork/=node_modules/@pythnetwork/
+solady/=node_modules/solady/
+forge-std/=lib/forge-std/src/

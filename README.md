@@ -1,0 +1,178 @@
+# kairos-protocol-bounty
+
+KairosSwap — on-chain interest-rate swaps. Source snapshot for the Guardian program.
+
+> **Generated, read-only source snapshot.** Produced from the KairosSwap protocol monorepo by an
+> export script. `contracts/` holds the audit-scope Solidity (plus the interfaces/libraries it
+> imports so it compiles); the Foundry suite + its mocks live under `test-foundry/` so the
+> export is **runnable**. Do not open PRs here — changes land upstream and a fresh snapshot is regenerated.
+
+## About KairosSwap
+
+KairosSwap is a DeFi protocol for **on-chain interest-rate swaps** — trade interest-rate movements
+with leverage, hedge interest-rate risk, or lock in a fixed yield. Each market pairs a fixed-rate
+side against a floating-rate side that settles against a reference-rate index derived from a live
+lending market (Aave / Compound / Morpho). An oracle stack (base-rate → risk-premium) feeds the
+rates, while a bucketed pool tracks collateral, mark-to-market, and liquidations.
+
+**Deeper dive:** full protocol documentation at [docs.kairosswap.com](https://docs.kairosswap.com).
+
+## Documentation
+
+Shipped with this snapshot (copied verbatim from the source repo, hash-pinned in
+[`manifest.json`](./manifest.json) → `docFiles`):
+
+- [`LICENSE`](./LICENSE) — Business Source License 1.1 — license terms for this source snapshot
+- [`ARCHITECTURE.md`](./ARCHITECTURE.md) — Protocol architecture, money-movement flows, and an audit triage map
+- [`contracts/CLAUDE.md`](./contracts/CLAUDE.md) — Authoritative architecture reference: file map, lifecycle, invariants & gotchas (agent-oriented)
+- [`ERROR_CODES.md`](./ERROR_CODES.md) — Full error-code reference (E1xx config … E7xx validation)
+- [`SCOPE_ASSUMPTIONS.md`](./SCOPE_ASSUMPTIONS.md) — Audit scope assumptions and known-accepted behaviors
+- [`test-foundry/README.md`](./test-foundry/README.md) — Test-suite layout, auditor walkthrough entry point, test-authoring footguns
+
+New to the protocol? Start with `ARCHITECTURE.md`, then run the executable walkthrough:
+`forge test --match-contract AuditorIntroTest -vvvv` (`test-foundry/AuditorIntro.t.sol`).
+
+## Previous audits
+
+KairosSwap has undergone prior security reviews. The reports are published at
+[docs.kairosswap.com/dev-docs/audit-reports](https://docs.kairosswap.com/dev-docs/audit-reports).
+
+## Provenance
+
+| | |
+|---|---|
+| Source commit | `0d5322470087b70050e46f989640b299775b3bf7` |
+| Generated at | `2026-08-27T21:13:17.595Z` |
+| Audit-scope files (listed / pulled in to compile) | 32 / 0 |
+| Test-support files (tests + mocks, **not** audit scope) | 213 |
+
+Every **audit-scope** file (`contracts/`) is hash-pinned in [`manifest.json`](./manifest.json)
+(`files[]`) and the table below — these are copied byte-for-byte, so their hashes pin back to the
+source commit. The `gitBlobSha` is the standard Git blob SHA-1 — reproduce it to confirm a match:
+
+```bash
+git hash-object contracts/SwapCore.sol     # == manifest.json -> files[].gitBlobSha
+sha256sum    contracts/SwapCore.sol         # == manifest.json -> files[].sha256
+```
+
+To verify the audit-scope files (and the shipped docs, which are also byte-for-byte copies) at
+once, run [`./verify.sh`](./verify.sh) — it recomputes each SHA-256 and checks it against
+[`manifest.sha256`](./manifest.sha256) (exit 0 = all match).
+
+The test-support files (`test-foundry/`) are **not** hashed: mocks are relocated and tests have
+their mock imports rewritten, so their bytes intentionally differ from the monorepo — a hash would
+be a false provenance signal. They are listed by path under `manifest.json` → `testSupportFiles`.
+
+`manifest.json.sourceRepoCommit` ties the whole set back to a single monorepo commit, so the
+reviewed source is provably the source that gets deployed.
+
+## Quick start
+
+Self-contained — `forge-std` (forge-std v1.14.0) is vendored under `lib/`, so there is **no `forge
+install` step**. Prerequisites: Node/npm and [Foundry](https://book.getfoundry.sh/getting-started/installation).
+From a fresh clone:
+
+```bash
+npm run all        # one-shot: install deps → compile → run tests → verify hashes
+```
+
+…or run the steps individually. These npm scripts are defined in `package.json`:
+
+| Script | What it runs |
+|---|---|
+| `npm run build`   | `npm install && forge build` — install deps, then compile contracts + tests |
+| `npm run compile` | `forge build` — recompile (deps already installed) |
+| `npm run test`    | `forge test` — unit + fuzz + invariant + stress suites |
+| `npm run verify`  | `bash verify.sh` — recompute every audit-scope file's hash vs `manifest.sha256` |
+| `npm run all`     | all of the above, from a clean checkout |
+
+Compiler settings match the protocol exactly (solc 0.8.34, optimizer runs=200, viaIR, cancun).
+
+CI runs the same checks on every push/PR to `main` — see
+[`.github/workflows/ci.yml`](./.github/workflows/ci.yml) (verify hashes → `forge build` → `forge test`).
+
+The **halmos** symbolic-execution suite (`test-foundry/halmos/`) is run with the separate `halmos`
+tool, not `forge test` (its `check_`-prefixed functions are ignored by Foundry):
+
+```bash
+pip install halmos
+halmos --match-contract Halmos
+```
+
+## Deployed addresses
+
+To match source to on-chain bytecode. Core protocol contracts:
+
+| Contract | base | mainnet |
+|---|---|---|
+| `Admin` | `0xaBed7A8186cF4934b6E11576926B8F168EF994B0` | — |
+| `Errors` | `0xb4E6447bcea388775a3856F27e41BCe7BDAdBc43` | — |
+| `SwapCore` | `0xDf5a2A49e12F4ADA466e1488e2105E2F9eFB7600` | — |
+| `SwapFormulas` | `0xdf5B6988ef5cA4460547Be6420d48a467D6495c1` | — |
+| `SwapPositionWrapper` | `0x4Cf10006412f389074A3227f763c65D817e84311` | — |
+| `Utils` | `0x9A5A52e82DE58BbB5418276114E1A12b87a1C4b1` | — |
+| `Views` | `0x1cfd06A656C7a228F06336F78Cf37be451921577` | — |
+| `VirtualShareLib` | `0xD6342C6273BC10F85cE0C1C9d8DeA79614439195` | — |
+
+### Oracle stacks
+
+The oracle stack is deployed as per-market named instances. Live stacks:
+
+#### Aave v3 USDC — live oracle stack (borrow)
+
+Reference rate → base swap rate → risk premium, as wired for the Aave USDC markets.
+
+| Role | Contract | base | mainnet |
+|---|---|---|---|
+| Reference rate (cumulative Aave borrow index) | `CumulativeIndexBorrowAave` | `0xb51227c0eD8f2EF6E363d4468bbD063D8FD4cF62` | `0xB921dbbC5b77787Ffd1C3cC78e6432df03025bb7` |
+| Base rate | `IndexBaseRateV1` | `0x816E7cC4B7dA640D8E0148383dA5BbBD4dAFB819` | `0xb11F5E14DE0403f3E1Db726d4811bdF3F9183Ae2` |
+| Base rate floor | `AaveBaseBorrowRateMinimum` | `0xCa099c1066383A766EE0f38Ed12de445CbF66725` | `0x1db3913CabA0485180a0A1aEdD53551F432e1C4D` |
+| Base swap rate (upgradable wrapper) | `UpgradableTenorRateOracle` | `0xbE11608E694D39672B41887c4003630a3170d4f9` | `0x9cEe19F1285234570403EE07C015aaE82E6f34dB` |
+| Risk premium (signed) | `RiskRateOracle` | `0x345Bb29e5031e3097459102b32c458a865cD6B20` | `0x9D2AB2720A374399AE922AFfBc075f6d0ceAB945` |
+| Risk-premium wrapper — upper (1d) | `UpgradableSidedPremiumOracle` | `0xf950E551B489e6187ff07520FDfe796E72383D1d` | `0x61d879FEc107b82455e87fc3d731a70afc679c88` |
+| Risk-premium wrapper — lower (1d) | `UpgradableSidedPremiumOracle` | `0xaC3b8c8E2D32311B8A6C6Ba2d95C17Eb95f1E81A` | `0x78182088202453EbBe942432F968Cdc7055451B6` |
+
+## Files
+
+The **`contracts/` tree is 100% audit scope.** The table below lists it: `source` is `listed`
+(explicitly exported) or `dependency` (pulled in so the project compiles).
+
+The runnable test suite lives under **`test-foundry/`**, and the mocks it needs under
+**`test-foundry/mocks/`** (relocated out of `contracts/` so the audited tree stays pure). All of it
+ships as `test-support` — out of audit scope and **not** hash-pinned (it's rewritten, so it differs
+from source by design); it's listed by path in [`manifest.json`](./manifest.json) → `testSupportFiles`.
+
+| File | Source | nSLOC | gitBlobSha | sha256 |
+|---|---|---|---|---|
+| `contracts/Admin.sol` | listed | 277 | `3cb66f40666377e912c5aca743499771664646f5` | `8e97ec03053c9ce5…` |
+| `contracts/SwapCore.sol` | listed | 849 | `8aa287672d2427c6d3f9ae51d74e0a14116609ed` | `82ea325bab264414…` |
+| `contracts/SwapPositionWrapper.sol` | listed | 259 | `210bdba287f9a613992b47a1996245e2388bfe92` | `ffcbe4fd480998f8…` |
+| `contracts/SwapStore.sol` | listed | 23 | `ecd7ce505d119e99bda4324e50adf453c3339768` | `b9dedb04160d330b…` |
+| `contracts/SwapStoreGovernor.sol` | listed | 181 | `513baeebacaf0a4ae1849bbc4590620548cb626f` | `bdcd2636333da7bf…` |
+| `contracts/interfaces/External.sol` | listed | 68 | `8b123d08e08bba241799e7d955f95247f4685842` | `75690e3c158e5886…` |
+| `contracts/interfaces/ISwapCore.sol` | listed | 118 | `9805f8af1a3cafbcca54efa70ed4eb95757136c5` | `4acb5544b53f925f…` |
+| `contracts/interfaces/ISwapPositionWrapper.sol` | listed | 44 | `ba951c771067fe971809469f513a2b4f097fab18` | `99b991e0a07a62b1…` |
+| `contracts/interfaces/Types.sol` | listed | 145 | `bbb7ba95e1b1bf8b2c1dfdb1da720d6902abdb20` | `1c57c9deda11aff6…` |
+| `contracts/lib/BucketBoundsLib.sol` | listed | 481 | `f5f6278feefc31e232a82fd008b37411e8221189` | `6a2724fb02fb9de7…` |
+| `contracts/lib/Errors.sol` | listed | 88 | `38d8090ec0489820bcd62d695ac59159a51e8e5a` | `d03baf3445ee039f…` |
+| `contracts/lib/OraclePokeLib.sol` | listed | 55 | `8d2240c8fa6076232cffb2d6caf5cc3c4c9adbea` | `f504e77bc21922a3…` |
+| `contracts/lib/PoolInternalsLib.sol` | listed | 289 | `0ed28e78686e2fd1b010b9f19cfddc2d37fc949d` | `4575e18525b332fd…` |
+| `contracts/lib/RateIndexLib.sol` | listed | 268 | `53e218c67c911a105a8be2d984ddefc300e72ec4` | `d63e5b56e81073e7…` |
+| `contracts/lib/SwapEvents.sol` | listed | 153 | `eda057ace1932fcf8ecf0c3610025767275122e3` | `c5f0ee839614ad7d…` |
+| `contracts/lib/SwapFormulas.sol` | listed | 1583 | `4bfc6dda1a65affc319e355f441f357d19639678` | `e8364b702a0fbc05…` |
+| `contracts/lib/Utils.sol` | listed | 1357 | `1564934e98a753bde6d7c9908aa876596fe5852f` | `d56a4f67bfd1baf5…` |
+| `contracts/lib/Views.sol` | listed | 834 | `128f6cd7803154bede6bd83b75e6fc4ad4fb4713` | `a845381cf4bf7962…` |
+| `contracts/lib/VirtualShareLib.sol` | listed | 542 | `887df9d93270793741d8aea4cb079bde6265a96a` | `3fc9811ed7cd8741…` |
+| `contracts/oracles/BaseRateAverageIndex/AaveBaseBorrowRateMinimum.sol` | listed | 31 | `c35b4f438617cf47b6e90906bd759e90777d23c3` | `cd65c72080808e48…` |
+| `contracts/oracles/BaseRateAverageIndex/IBaseRateMinimum.sol` | listed | 4 | `b242cc399c3ad28697ffda86772ca11c3654bce8` | `5401929740ab59ea…` |
+| `contracts/oracles/BaseRateAverageIndex/IndexBaseRateV1.sol` | listed | 285 | `571c835feda6f422cbad3405eac5a8758cec24e3` | `e6b3b9961dcc4e4b…` |
+| `contracts/oracles/BaseTimelockedOracle.sol` | listed | 692 | `783d26dd81a02b45fa66f8df13db52c3fe661f54` | `5a152802912580c2…` |
+| `contracts/oracles/RiskRateOracle.sol` | listed | 156 | `52c47902551352fae3254325170136b840fcd279` | `c3739bd59eb3252d…` |
+| `contracts/oracles/adapters/ChainlinkAdapter.sol` | listed | 82 | `27d9ef5bcf43588331051698af2f678d10cd7777` | `579382d8c404f567…` |
+| `contracts/oracles/adapters/PythAdapter.sol` | listed | 82 | `513a50ac2cc6ee59199d445a76a5358ba78f4962` | `f22f6ddfa711cc8e…` |
+| `contracts/oracles/cumulativeIndex/AbstractCumulativeIndex.sol` | listed | 25 | `60f3ddc40d198d26a32544be9906e28672920711` | `7d75c8a8b1ad96c3…` |
+| `contracts/oracles/cumulativeIndex/CumulativeIndexBorrowAave.sol` | listed | 27 | `5f969e6be51e4282e206840abe014ae2aae8ecbc` | `0451034bc849ec21…` |
+| `contracts/oracles/wrappers/BaseUpgradableOracleWrapper.sol` | listed | 196 | `abba3bcdcdb5cc187151d3160c1e1292a1fedd09` | `458ef8a03137d671…` |
+| `contracts/oracles/wrappers/UpgradableRateOracle.sol` | listed | 37 | `8317536955e56aa9a9531ccc11ba13f76d7d4f6a` | `406bcd92bd9ca63a…` |
+| `contracts/oracles/wrappers/UpgradableSidedPremiumOracle.sol` | listed | 62 | `263878c133c45b5c277cb538852a901d22606cb9` | `8cbfdbac4dbff41c…` |
+| `contracts/oracles/wrappers/UpgradableTenorRateOracle.sol` | listed | 169 | `e786c675f090f37d39130bdb00f408d6e616685a` | `4e7e8180e8e8877d…` |
