@@ -105,14 +105,20 @@ To match source to on-chain bytecode. Core protocol contracts:
 
 | Contract | base | mainnet |
 |---|---|---|
-| `Admin` | `0xaBed7A8186cF4934b6E11576926B8F168EF994B0` | — |
-| `Errors` | `0xb4E6447bcea388775a3856F27e41BCe7BDAdBc43` | — |
-| `SwapCore` | `0xDf5a2A49e12F4ADA466e1488e2105E2F9eFB7600` | — |
-| `SwapFormulas` | `0xdf5B6988ef5cA4460547Be6420d48a467D6495c1` | — |
-| `SwapPositionWrapper` | `0x4Cf10006412f389074A3227f763c65D817e84311` | — |
-| `Utils` | `0x9A5A52e82DE58BbB5418276114E1A12b87a1C4b1` | — |
-| `Views` | `0x1cfd06A656C7a228F06336F78Cf37be451921577` | — |
-| `VirtualShareLib` | `0xD6342C6273BC10F85cE0C1C9d8DeA79614439195` | — |
+| `Admin` | `0xa41704146AA45cb89D29aE2B317ee05D4d7bbB2C` | — |
+| `Errors` | `0x6bfB91bA3306270D56CF9659316D48c35Cf620C3` | — |
+| `SwapCore` (= `SwapStore` proxy; SwapCore ABI at this address) | `0x43AA61834a0beBdC2023a0140aCFAb00A675EE90` | — |
+| `SwapFormulas` | `0x8b93652Ff37d63e5Ee6B4c28EE9CB1D2aB04D3Aa` | — |
+| `SwapPositionWrapper` | `0xdeD1FEE348C8793B46896F27A7D3B299FdA4a70D` | — |
+| `Utils` | `0x420370E7438A45D342b6c5D700a53cD56862aC41` | — |
+| `Views` | `0x233Df4536C38Bdc029ff54BfAC5F408A79dE95c4` | — |
+| `VirtualShareLib` | `0x561e285B9069e5f961Df125bF44eB011D6E3AF27` | — |
+| `SwapCoreImpl` | `0xb43AAEd98E2a6287c6934af264749c79ce89FE67` | — |
+| `SwapStore` | `0x43AA61834a0beBdC2023a0140aCFAb00A675EE90` | — |
+| `SwapStoreGovernor` | `0x10Ac3b13c115CcEEB9D3dD28f7b31e662AaA3771` | — |
+| `RateIndexLib` | `0xE9Aff1433B4C75d47f02b2FD2D5779De0B26A414` | — |
+| `BucketBoundsLib` | `0x9A6D644261a742150883c351Cc9848c994d4BF95` | — |
+| `PoolInternalsLib` | `0x35c822803fC8c2C84d850e3122222F020701A519` | — |
 
 ### Oracle stacks
 
@@ -124,10 +130,12 @@ Reference rate → base swap rate → risk premium, as wired for the Aave USDC m
 
 | Role | Contract | base | mainnet |
 |---|---|---|---|
-| Reference rate (cumulative Aave borrow index) | `CumulativeIndexBorrowAave` | `0xb51227c0eD8f2EF6E363d4468bbD063D8FD4cF62` | `0xB921dbbC5b77787Ffd1C3cC78e6432df03025bb7` |
-| Base rate | `IndexBaseRateV1` | `0x816E7cC4B7dA640D8E0148383dA5BbBD4dAFB819` | `0xb11F5E14DE0403f3E1Db726d4811bdF3F9183Ae2` |
-| Base rate floor | `AaveBaseBorrowRateMinimum` | `0xCa099c1066383A766EE0f38Ed12de445CbF66725` | `0x1db3913CabA0485180a0A1aEdD53551F432e1C4D` |
-| Base swap rate (upgradable wrapper) | `UpgradableTenorRateOracle` | `0xbE11608E694D39672B41887c4003630a3170d4f9` | `0x9cEe19F1285234570403EE07C015aaE82E6f34dB` |
+| Reference rate (cumulative Aave borrow index) | `CumulativeIndexBorrowAave` | `0xDF0812F3A05f9E43688e8Bc31ADd2E7b672ce19B` | `0xB921dbbC5b77787Ffd1C3cC78e6432df03025bb7` |
+| Base rate | `IndexBaseRateV1` | `0xE62ef67bBA882017Ff7427AC0Bb6755E1B9DB818` | `0xb11F5E14DE0403f3E1Db726d4811bdF3F9183Ae2` |
+| Base rate floor | `AaveBaseBorrowRateMinimum` | `0x5BeC6e50c4984e90B781d64b92e9EAf9193baE17` | `0x1db3913CabA0485180a0A1aEdD53551F432e1C4D` |
+| Base swap rate — fixed side (upgradable wrapper) | `UpgradableTenorRateOracle` | `0x40dC9A3CDc382945601750092C1CD796b51F31d5` | `0x9cEe19F1285234570403EE07C015aaE82E6f34dB` |
+| Base swap rate — floating side (raw twin) | `RawIndexBaseRateV1` | `0xdf0dcbfF098Be167ad6691BFC32445f5cE85E407` | — |
+| Base swap rate — floating side (upgradable wrapper) | `UpgradableTenorRateOracle` | `0xCe512E2231c9644ba21a31F288aee1E3Ad245613` | — |
 | Risk premium (signed) | `RiskRateOracle` | `0x345Bb29e5031e3097459102b32c458a865cD6B20` | `0x9D2AB2720A374399AE922AFfBc075f6d0ceAB945` |
 | Risk-premium wrapper — upper (1d) | `UpgradableSidedPremiumOracle` | `0xf950E551B489e6187ff07520FDfe796E72383D1d` | `0x61d879FEc107b82455e87fc3d731a70afc679c88` |
 | Risk-premium wrapper — lower (1d) | `UpgradableSidedPremiumOracle` | `0xaC3b8c8E2D32311B8A6C6Ba2d95C17Eb95f1E81A` | `0x78182088202453EbBe942432F968Cdc7055451B6` |
