@@ -1,7 +1,7 @@
 {
   "repo": "kairos-protocol-bounty",
-  "sourceRepoCommit": "0d5322470087b70050e46f989640b299775b3bf7",
-  "generatedAt": "2026-08-27T21:13:17.595Z",
+  "sourceRepoCommit": "60e4084a44509ee4abf3fee00cdeaad6f8ce5c58",
+  "generatedAt": "2026-09-14T16:17:29.981Z",
   "counts": {
     "listed": 32,
     "dependencies": 0,
@@ -465,8 +465,8 @@
     {
       "path": "contracts/CLAUDE.md",
       "note": "Authoritative architecture reference: file map, lifecycle, invariants & gotchas (agent-oriented)",
-      "gitBlobSha": "06ed921137c42199efc4aa8a89050f18f561f29e",
-      "sha256": "4e360407dabaaeee38f539acd6fc8c71fe4a75ac264522267771a135301f510f"
+      "gitBlobSha": "e65ec3c9902f4985cfc5fe98ba617f51bbc528b3",
+      "sha256": "d066ffa1c49573b35a813da3ab35d3206b2b613ecbccb1f6a490c36bb43c1446"
     },
     {
       "path": "ERROR_CODES.md",
