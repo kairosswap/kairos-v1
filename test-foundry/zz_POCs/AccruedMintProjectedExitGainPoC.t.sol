@@ -68,6 +68,8 @@ contract AccruedMintProjectedExitGainPoC is BaseTest {
             false,
             1,
             Types.RateConvention.Cumulative,
+            0, // buyRateLimitWad
+            false, // capEarlyExitGain
             address(0),
             0,
             type(uint256).max
@@ -157,11 +159,19 @@ contract AccruedMintProjectedExitGainPoC is BaseTest {
 
         // (2) NEITHER ordering lets the JIT depositor profit — the exploit is closed symmetrically.
         //     Attack ordering (deposit-then-exit, withdraw after the 12h vest — the exploit timeline):
-        //     the crystallized gain is withheld in the reserve, which drips over the ~89d REMAINING
-        //     TERM, not the 12h vest, so the attacker recovers ~its deposit (the sub-0.5% residual is
-        //     drip legitimately earned during the 12h it actually bore pool risk). On the vulnerable
-        //     code this withdrawal returned the deposit PLUS a >300_000e6 (>30%) skim.
-        assertLe(attackOut, deposit + deposit / 200, "attacker profited from the pre-exit deposit (finding not fixed)");
+        //     the crystallized gain is withheld in the reserve, which drips over the horizon rather
+        //     than the 12h vest, so the attacker recovers ~its deposit. The residual is drip
+        //     legitimately earned during the 12h it actually bore pool risk — it cannot be collected
+        //     early, since the profit-vest window burns at min(current, entry) throughout. On the
+        //     vulnerable code this withdrawal returned the deposit PLUS a >300_000e6 (>30%) skim.
+        //
+        //     Threshold re-based from 0.5% when PoolInternalsLib.MAX_VEST_DRIP capped the horizon at
+        //     30d: a shorter horizon drips faster, so the same 12h hold collects more. Measured
+        //     +0.19% uncapped (~89d) vs +0.57% at the 30d cap. 1% keeps margin over the capped value
+        //     while staying ~30x below the >30% skim this test exists to catch; assertion (3) below
+        //     is the one that detects the finding's actual signature (attacker gain == incumbent
+        //     loss), and it is unchanged.
+        assertLe(attackOut, deposit + deposit / 100, "attacker profited from the pre-exit deposit (finding not fixed)");
         //     Control ordering (exit-then-deposit): entering the reserve-live pool at raw NAV and
         //     leaving mid-drip is a loss, never a gain — the anti-skim mint pricing at work.
         assertLe(controlOut, deposit + deposit / 200, "post-exit depositor profited (finding not fixed)");

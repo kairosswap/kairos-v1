@@ -58,6 +58,8 @@ contract CumulativeOnlyOracleViewsTest is BaseTest {
             false,
             1,
             Types.RateConvention.Cumulative,
+            0, // buyRateLimitWad
+            false, // capEarlyExitGain
             address(0), // expectedFeeToken
             0, // maxFeeAmount
             type(uint256).max // deadline
@@ -140,6 +142,8 @@ contract SpotRateOracleViewsTest is BaseTest {
             false,
             1,
             Types.RateConvention.SpotRate,
+            0, // buyRateLimitWad
+            false, // capEarlyExitGain
             address(0), // expectedFeeToken
             0, // maxFeeAmount
             type(uint256).max // deadline

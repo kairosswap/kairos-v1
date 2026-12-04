@@ -2,9 +2,10 @@
 pragma solidity 0.8.34;
 
 import "@chainlink/contracts/src/v0.8/shared/interfaces/AggregatorV3Interface.sol";
+import { ERC165 } from "@openzeppelin/contracts/utils/introspection/ERC165.sol";
 import "../../interfaces/External.sol";
 
-contract ChainlinkAdapter is IRateOracle {
+contract ChainlinkAdapterV0 is ERC165, IRateOracle {
     /// @notice Most negative value accepted for `minRateWad`. Mirrors `SwapFormulas.MAX_RATE_WAD`
     ///         (1e27 WAD = 1e9x notional/yr), the magnitude beyond which `Utils.normalizeRateInBounds`
     ///         rejects a reading outright (E725) — a floor below it could never bind before that gate.
@@ -103,7 +104,8 @@ contract ChainlinkAdapter is IRateOracle {
             if (answer != 0) return false;
             if (startedAt == 0) return false;
 
-            if (gracePeriod > 0 && startedAt <= block.timestamp && block.timestamp - startedAt < gracePeriod) return false;
+            if (gracePeriod > 0 && startedAt <= block.timestamp && block.timestamp - startedAt < gracePeriod)
+                return false;
 
             return true;
         } catch {
@@ -120,8 +122,14 @@ contract ChainlinkAdapter is IRateOracle {
         return value;
     }
 
-    function setReferenceRate(int256 newRate) external {
-        // Chainlink adapters don't support setting rates - they read from external feeds
-        // This function is required by the IRateOracle interface but does nothing
+    /// @inheritdoc ERC165
+    /// @dev Both ids are advertised because `BaseUpgradableOracleWrapper` probes them
+    ///      separately: `type(IRateOracle).interfaceId` covers only `getRate()`, since
+    ///      Solidity excludes inherited functions from an interface's id.
+    function supportsInterface(bytes4 interfaceId) public view virtual override(ERC165) returns (bool) {
+        return
+            interfaceId == type(IOracleMetadata).interfaceId ||
+            interfaceId == type(IRateOracle).interfaceId ||
+            super.supportsInterface(interfaceId);
     }
 }

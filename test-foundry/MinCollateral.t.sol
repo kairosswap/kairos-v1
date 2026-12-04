@@ -41,6 +41,8 @@ contract MinCollateralTest is BaseTest {
             false,
             CUSTOM_MIN,
             Types.RateConvention.Cumulative,
+            0, // buyRateLimitWad
+            false, // capEarlyExitGain
             address(0), // expectedFeeToken
             0, // maxFeeAmount
             type(uint256).max // deadline
@@ -138,6 +140,8 @@ contract MinCollateralTest is BaseTest {
             false,
             0, // minCollateral = 0 should revert
             Types.RateConvention.Cumulative,
+            0, // buyRateLimitWad
+            false, // capEarlyExitGain
             address(0), // expectedFeeToken
             0, // maxFeeAmount
             type(uint256).max // deadline

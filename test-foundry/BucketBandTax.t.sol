@@ -284,11 +284,11 @@ contract BucketBandTaxTest is BucketBoundsTest {
     ///         Width here is bps OF NOTIONAL; multiply by the bucket's pool share and notional/LP amplification
     ///         for the LP-facing share-price cost (see LpWithdrawTaxRegimes).
     ///
-    ///         FINDING (center 14%, 12x lev, deep profit): 1pp=8, 1.5pp=12, 2pp=17, 3pp=19, 4pp=19 bps.
-    ///         The tax grows then SATURATES (~19 bps here) — the binding buyer-collateral cap clamps the
-    ///         extreme member, so past a point widening the rate spread no longer widens the bound. So even
-    ///         wide bands carry a BOUNDED cap-binding tax, and the calm/netting path pays none of it (leak is
-    ///         dust at every width). The tax is only paid by the minority of buckets where a cap actually binds.
+    ///         FINDING (center 14%, 12x lev, deep profit): 1pp=0, 1.5pp=0, 2pp=0, 3pp=1, 4pp=1 bps. Every
+    ///         member sits at its buyer-collateral cap, so the clamp envelope
+    ///         (BucketBoundsLib.clampEnvelope) holds the bracket at the box-min cap: widening the rate
+    ///         spread barely widens the bound. The calm/netting path pays none of it (leak is dust at
+    ///         every width), and the tax is only paid by the minority of buckets where a cap binds.
     function test_tax_vsBandWidth() public view {
         int256 c = 0.14e18;
         uint256 w1 = _widthBps("1.0pp band (13.5/14.5%) width bps:", c - 0.005e18, c + 0.005e18);
@@ -296,12 +296,11 @@ contract BucketBandTaxTest is BucketBoundsTest {
         uint256 w2 = _widthBps("2.0pp band (13.0/15.0%) width bps:", c - 0.010e18, c + 0.010e18);
         uint256 w3 = _widthBps("3.0pp band (12.5/15.5%) width bps:", c - 0.015e18, c + 0.015e18);
         uint256 w4 = _widthBps("4.0pp band (12.0/16.0%) width bps:", c - 0.020e18, c + 0.020e18);
-        // Monotone NON-decreasing then saturating: wider bands admit a wider worst-case intra-band pair ->
-        // wider bracket, until the binding cap clamps the extreme member and the width plateaus.
-        assertLt(w1, w15, "1.5pp tax > 1pp");
-        assertLt(w15, w2, "2pp tax > 1.5pp");
-        assertLt(w2, w3, "3pp tax > 2pp");
-        assertLe(w3, w4, "4pp tax >= 3pp (saturates as the cap clamps the extreme member)");
-        assertLt(w4, 40, "cap-binding intra-band tax stays bounded (< 40 bps of notional) even at 4pp");
+        // Monotone non-decreasing: a wider band admits a wider worst-case intra-band pair.
+        assertLe(w1, w15, "1.5pp tax >= 1pp");
+        assertLe(w15, w2, "2pp tax >= 1.5pp");
+        assertLe(w2, w3, "3pp tax >= 2pp");
+        assertLe(w3, w4, "4pp tax >= 3pp");
+        assertLt(w4, 5, "cap-binding intra-band tax stays under 5 bps of notional even at 4pp");
     }
 }

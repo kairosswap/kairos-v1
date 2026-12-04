@@ -6,6 +6,7 @@ import { SwapFormulas } from "./SwapFormulas.sol";
 import { Errors } from "./Errors.sol";
 import { Math } from "@openzeppelin/contracts/utils/math/Math.sol";
 import { SafeCast } from "@openzeppelin/contracts/utils/math/SafeCast.sol";
+import { ITenorRateOracle } from "../interfaces/External.sol";
 
 /// @title PoolInternalsLib
 /// @notice Leaf-level pool internals kept out of Utils for EIP-170 headroom: the early-exit /
@@ -31,6 +32,16 @@ library PoolInternalsLib {
         bytes32 indexed marketId, bytes32 indexed swapId, uint256 clipped, uint256 booked, bool isLiquidation
     );
 
+    /// @notice Ceiling on the vesting drip horizon. The canceled remaining term is the natural
+    ///         recognition period but is unbounded in market config: on a long-tenor market it would
+    ///         withhold the reserve from NAV — and gate a full last-LP exit (E419) — for years.
+    /// @dev Tradeoff: a shorter horizon returns withheld value to NAV faster, so an LP already in the
+    ///      pool at a forced exit recognizes more of it once its profit-vest window lapses. The window
+    ///      burns at min(current, entry), so that value is bought with a mandatory hold, never
+    ///      sandwiched. zz_POCs/AccruedMintProjectedExitGainPoC bounds the residual and is calibrated
+    ///      to this value — lower it only with that PoC re-based.
+    uint256 internal constant MAX_VEST_DRIP = 30 days;
+
 
     /// @dev Bundles the forced-settlement-local values for vestSettlementJump (early exit and
     ///      liquidation) so the call stays within the stack limit. `realizedNavChange` = the signed
@@ -39,6 +50,9 @@ library PoolInternalsLib {
     ///      when reconstructing the "with swap" mark. `bucketId` is passed in (the caller derives it
     ///      via Utils) to keep this a leaf library with no Utils dependency.
     struct EarlyExitVestCtx {
+        // The exiting swap's own remaining-tenor base quote. The marginal marks read it only when
+        // the swap was its bucket's sole member (it is then the with-bucket's tenor quote); with
+        // survivors each reconstructed bucket is quoted at its own average tenor (_bucketTenorRates).
         int256 projectedRate;
         uint256 effectiveIndex;
         int256 realizedNavChange;
@@ -51,9 +65,14 @@ library PoolInternalsLib {
         // straight-line.
         bool compoundAccrued;
         // False only on the liquidation path when the base-rate quote was unavailable and
-        // `projectedRate` is a stale entry-rate placeholder. Marking off that placeholder is not a
-        // conservative bound, so vestSettlementJump fails closed on gain recognition instead.
+        // `projectedRate` is a stale entry-rate placeholder. vestSettlementJump then ignores it and
+        // marks the swap at the lowest fair mark its side can reach.
         bool baseQuoteLive;
+        // SwapCore.hasExpiredUnsettledAtHead for this market at the settlement instant (like bucketId,
+        // derived by the caller — the queue lives in SwapCore, out of this leaf library's reach). True
+        // also when the bounded queue scan cannot verify the head. Constant false on the early-exit
+        // path: exitSwapEarly's E415 gate has already refused while any head was matured-unsettled.
+        bool marketHasExpiredUnsettled;
     }
 
     /// @notice Outstanding still-withheld early-exit vesting as of now, decaying linearly from
@@ -81,12 +100,25 @@ library PoolInternalsLib {
     ///         Shared by the early-exit and buyer-side-liquidation paths; the only difference is
     ///         which event fires.
     /// @dev The min is the burn-price basis (BucketBoundsLib.poolBurnPrice takes the lower of the
-    ///      fair/accrued bounds), so the withheld amount is the rise above the most conservative
-    ///      transactable mark. Sizing against fair alone under-withholds whenever the projected
-    ///      remaining leg favors the pool (fair > accrued): that leg is priced into fair but NOT
-    ///      into the accrued-basis mint price, so its crystallization would step the mint basis up
-    ///      and let a share minted an instant earlier skim it after the profit-vest window. When
-    ///      accrued >= fair the min degrades to the original fair sizing.
+    ///      fair/accrued bounds), so the withheld amount is at least the rise above the most
+    ///      conservative transactable mark. Sizing against fair alone under-withholds whenever the
+    ///      projected remaining leg favors the pool (fair > accrued): that leg is priced into fair
+    ///      but NOT into the accrued-basis mint price, so its crystallization would step the mint
+    ///      basis up and let a share minted an instant earlier skim it after the profit-vest window.
+    ///      When accrued >= fair the min degrades to the original fair sizing.
+    ///
+    ///      Accepted over-withhold: the burn basis is the POOL-wide min(Σaccrued, Σfair), but this
+    ///      takes the min over the swap's own marginals, after differencing. The pool's true change
+    ///      lies between the two marginals whichever leg binds, so the reserve is never smaller than
+    ///      the exact jump. It is larger when the swap's accrued−fair marginal gap and the pool's
+    ///      accrued−fair gap without the swap have opposite signs, by min(|accruedPnL − fairPnL|,
+    ///      |pool gap|). The excess is backed (_bookVesting's collateral clamp) and drips back to the
+    ///      remaining LPs within MAX_VEST_DRIP. Direct mints price without the reserve deduction and
+    ///      cannot capture it; a VaultV2 deposit made during the drip can, because the market adapter
+    ///      reports NAV net of the reserve (KairosMarketAdapter._realAssets). A per-bucket
+    ///      min(with) − min(without) is not a safe substitute: it under-withholds whenever other
+    ///      buckets bind the pool to the other leg, a NAV step a permissionless liquidation could
+    ///      trigger. Exact sizing needs both legs summed over the whole book.
     /// @param isLiquidation Selects LiquidationValueVested (true) vs EarlyExitValueVested (false).
     function vestSettlementJump(
         Types.VestingReserve storage vesting,
@@ -101,47 +133,95 @@ library PoolInternalsLib {
     ) public {
         // jump = realizedNavChange - the swap's marginal contribution to the pre-exit transactable NAV,
         // on the conservative min(accrued, fair) basis (see @dev). Two guards decide whether that
-        // contribution is measured exactly or replaced by a conservative floor:
+        // contribution is measured exactly or replaced by the swap's own mark:
         //
         // (1) Bucket homogeneity. _swapMarginalMtmPnL prices the bucket as if every member were live at
-        //     ctx.projectedRate/effectiveIndex — true for the departing swap (a forced exit is pre-maturity)
+        //     its bucket's tenor quote / ctx.effectiveIndex — true for the departing swap (a forced exit is pre-maturity)
         //     but NOT for a co-member that has matured and is still unsettled (a wide bucketInterval, or a
         //     recycled slot). Such a bystander is mispriced, and the nonlinear netted mark (collateral caps,
         //     index means) does not cancel it in the with/without delta, so the exact jump can under- or
-        //     over-book. E415 keeps LP mint/burn out of this state; the forced-exit paths do not. Precondition
+        //     over-book. E415 keeps LP mint/burn and early exit clear of it; liquidation is ungated. Precondition
         //     to trust the exact mark: no survivor may have matured. buckets[ctx.bucketId] is the post-removal
         //     survivor bucket, and minEntryTime is a provable LOWER bound on every survivor's entry time
         //     (widen-only min, or the certifiedBoxTighten Samuelson lo), so `minEntryTime + swapTerm <= now`
         //     fires whenever one may have — fail-closed, never a false negative. Empty bucket => sole member
         //     => no bystander (minEntryTime is zeroed there, hence the lpNotional guard).
         //
-        // (2) Live base quote. Off a possibly-mixed bucket OR a non-live base quote (a stale entry-rate
-        //     placeholder), book jump = realizedNavChange + originalPoolBacking. The floor covers every
-        //     TRANSACTABLE release of this swap: the bracket route caps its loss-side contribution at
-        //     originalPoolBacking per member, and the netting gate admits a mark only when no per-swap
-        //     cap can bind — there the netted point is the true per-swap sum, so the marginal is this
-        //     swap's own cap-slack value >= -originalPoolBacking. It is NOT an upper bound on the raw
-        //     netted marginal: with the with-mark pinned at the bucket-LEVEL loss clamp and survivors
-        //     net positive, the exact branch measures a jump larger by up to the survivors' caps —
-        //     excess living only on marks the netting gate keeps out of transactable prices
-        //     (VestConservativeFloorCapPinned.t.sol pins both directions). It over-reserves in the
-        //     common case — _bookVesting clamps the excess to free collateral and it drips back over the
-        //     canceled term. A pool-side liquidation is a NAV decrease (realizedNavChange <= 0, backing
-        //     released not seized), so this no-ops. Booking realizedNavChange alone is NOT enough: when the
-        //     swap marks the pool DOWN the conservative mark is < 0 and the true jump exceeds seized collateral.
+        //     minEntryTime alone cannot carry that test: it is a min over members EVER added, lifted only
+        //     by the certifiedBoxTighten Samuelson bound, so a departed oldest member's ghost pins it until
+        //     the bucket drains, and past ghostEntry + swapTerm the test reads true forever on an all-live
+        //     bucket (VestArmedBucketCostBound.t.sol). ctx.marketHasExpiredUnsettled is the corroborating
+        //     condition that cannot go stale: expiryQueue is entry-ordered, a market's swaps share swapTerm
+        //     (entry order == expiry order), and the pointer only advances past settled members, so an
+        //     unmatured head proves no open swap has matured anywhere. Both conditions are necessary;
+        //     requiring both is strictly tighter and still fail-closed. The queue term is market-wide, so
+        //     a bucket-local false positive remains while some OTHER bucket holds a matured-unsettled
+        //     member. Early exit passes it as a constant false — its E415 gate refused while any head was
+        //     matured and nothing inside the tx can mature one — so this fallback is reachable only from
+        //     liquidation.
+        //
+        // (2) Live base quotes. Off a possibly-mixed bucket OR a non-live base quote (a stale entry-rate
+        //     placeholder, or — liquidation only — an unreadable per-bucket tenor quote), the swap is
+        //     marked on its own instead: a one-member bucket of its terms and caps, the exact path's
+        //     sole-member case. The per-swap-clamped PnL that the mint/burn bracket bounds changes by
+        //     that value when the swap leaves, whatever its co-members are, so the reserve
+        //     neither leaks a step past the mint price nor depresses NAV below its pre-liquidation
+        //     mark. A worst-case reserve is NOT conservative: withholding value the pool already
+        //     carried steps the vesting-deducted NAV down, and a vault adapter mints at that price.
+        //     Accepted residual: the netted marks the vault adapter prices at clamp only at the bucket
+        //     level, so when a live co-member's loss runs past its own backing, the own mark reserves
+        //     less than the netted step and the adapter's NAV steps up by at most that excess. It only
+        //     moves value between vault depositors; direct mint/burn stay continuous
+        //     (VestOwnMarkCrossCapped.t.sol, VestOwnMarkDirectLp.t.sol). Closing it exactly needs the
+        //     marginal on a bucket with its matured members virtually removed, as the vault NAV does.
+        //
+        //     Without a live quote the fair mark is unknown, and the reserve must not come in under
+        //     the one a live quote would book: a vault depositor who entered before the outage would
+        //     collect the difference when prices resume (LiquidationBaseOracleFailClosed_Resolved).
+        //     The swap is marked at the lowest fair mark its side can reach instead: a zero quote for
+        //     a BUY_FLOATING swap on a Cumulative market, whose pool receives the floating leg and
+        //     whose quotes are never negative; otherwise -originalPoolBacking, the mark's own floor.
+        //     A pool-side liquidation is a NAV decrease (realizedNavChange = -backing <= any of
+        //     these marks), so this no-ops.
+        //     Accepted residual: off the zero-quote case (BUY_FIXED, or a Spot convention) a
+        //     liquidation during a base-quote outage still books the backing floor. That floors
+        //     the vesting-deducted NAV the vault adapter mints at, so vault entrants dilute
+        //     incumbents until the reserve drips out.
         Types.Bucket storage survivorBucket = buckets[ctx.bucketId];
         bool mayContainMatured = survivorBucket.lpNotional > 0
+            && ctx.marketHasExpiredUnsettled
             && uint256(survivorBucket.minEntryTime) + market.swapTerm <= block.timestamp;
         int256 jump;
-        if (ctx.baseQuoteLive && !mayContainMatured) {
-            (int256 accruedPnL, int256 fairPnL) = _swapMarginalMtmPnL(market, swap, buckets, convention, ctx);
-            int256 conservativePnL = accruedPnL < fairPnL ? accruedPnL : fairPnL;
-            jump = ctx.realizedNavChange - conservativePnL;
-        } else {
-            jump = ctx.realizedNavChange + SwapFormulas.safeCast(ctx.originalPoolBacking);
+        bool exact = ctx.baseQuoteLive && !mayContainMatured;
+        if (exact) {
+            int256 accruedPnL;
+            int256 fairPnL;
+            (accruedPnL, fairPnL, exact) = _swapMarginalMtmPnL(market, swap, buckets, convention, ctx);
+            if (exact) {
+                jump = ctx.realizedNavChange - (accruedPnL < fairPnL ? accruedPnL : fairPnL);
+            } else if (!isLiquidation) {
+                // An early exit holds the per-bucket quotes to the bar its own quote met
+                // (Utils.getBaseRateOracle reverts on a stale read); only liquidation may fall back.
+                revert Errors.E611();
+            }
+        }
+        if (!exact) {
+            int256 own;
+            if (ctx.baseQuoteLive) {
+                own = _ownMark(market, swap, convention, ctx, ctx.projectedRate);
+            } else if (
+                market.rateType == Types.RateType.BUY_FLOATING && convention == Types.RateConvention.Cumulative
+            ) {
+                // The pool receives the projected floating leg and Cumulative quotes are never negative,
+                // so a zero quote is this swap's lowest possible fair mark.
+                own = _ownMark(market, swap, convention, ctx, 0);
+            } else {
+                own = -SwapFormulas.safeCast(ctx.originalPoolBacking);
+            }
+            jump = ctx.realizedNavChange - own;
         }
         if (jump <= 0) return;
-        // remainingTerm == the canceled portion of the term (forced exit ⇒ elapsed < swapTerm).
+        // The canceled portion of the term (forced exit ⇒ elapsed < swapTerm); _bookVesting caps it.
         uint256 remainingTerm = market.swapTerm - (block.timestamp - swap.entryTimestamp);
         uint256 booked = _bookVesting(vesting, pool, uint256(jump), remainingTerm);
         if (booked > 0) {
@@ -155,11 +235,13 @@ library PoolInternalsLib {
     }
 
     /// @notice Records `amount` of an early-exit crystallization into the vesting reserve, held out
-    ///         of NAV and decaying back in over the swap's canceled remaining term. No tokens move:
-    ///         the value stays in pool.totalCollateral, and vestingOutstanding subtracts it from
-    ///         every NAV/capacity read until it fully drips. Blends with any live reserve — the
-    ///         combined outstanding re-bases to now and drips over the later of the two horizons
-    ///         (holds longer, never shorter).
+    ///         of NAV and decaying back in over `remainingTerm`, capped at MAX_VEST_DRIP: the reserve
+    ///         is withheld from every NAV read, so an uncapped horizon on a long-tenor market strands
+    ///         LP value — and blocks a full last-LP exit (E419) — for the rest of the canceled term.
+    ///         No tokens move: the value stays in pool.totalCollateral, and vestingOutstanding
+    ///         subtracts it from every NAV/capacity read until it fully drips. Blends with any live
+    ///         reserve — the combined outstanding re-bases to now and drips over the later of the two
+    ///         horizons (holds longer, never shorter).
     /// @dev Withholds the FULL jump, capped only at the physically-present, not-already-withheld
     ///      collateral (totalCollateral − live) — a solvency net so the reserve can never withhold
     ///      value the pool does not hold, not a throttle.
@@ -171,6 +253,7 @@ library PoolInternalsLib {
         uint256 remainingTerm
     ) internal returns (uint256 booked) {
         if (amount == 0 || remainingTerm == 0) return 0;
+        if (remainingTerm > MAX_VEST_DRIP) remainingTerm = MAX_VEST_DRIP;
         uint256 live = vestingOutstanding(v);
         uint256 free = pool.totalCollateral > live ? pool.totalCollateral - live : 0;
         booked = amount > free ? free : amount;
@@ -178,8 +261,9 @@ library PoolInternalsLib {
         uint256 nowTs = block.timestamp;
         uint64 newEnd = uint64(nowTs + remainingTerm);
         if (live > 0 && v.dripEnd > newEnd) newEnd = v.dripEnd;
-        // Solvency floor: booked ≤ free = totalCollateral − live, so v.amount ≤ totalCollateral ALWAYS
-        // (⇒ vestingOutstanding ≤ totalCollateral). Do not remove the clamp above: an unbacked reserve
+        // Solvency floor: booked ≤ free = totalCollateral − live, so v.amount ≤ totalCollateral at
+        // booking. Later LP withdrawals lower totalCollateral without touching the reserve, so the
+        // bound does not persist; NAV reads floor instead. Do not remove the clamp above: an unbacked reserve
         // withholds value the pool doesn't hold, under-valuing every NAV/capacity read that excludes it
         // (VestingClamp.t.sol pins this).
         v.amount = live + booked;
@@ -199,21 +283,57 @@ library PoolInternalsLib {
     ///      "without" state; "with" is reconstructed in memory by re-adding the swap's weighted terms
     ///      (inverse of removeSwapFromBucket, using ctx's PRE-settlement collateral for the caps). The
     ///      bucket is loaded twice so the two marks use independent memory copies (memory-to-memory
-    ///      assignment would alias). Both marks use ctx.projectedRate/effectiveIndex, so any
-    ///      per-bucket-tenor approximation cancels in the delta. ctx.bucketId is the swap's sub-bucket
-    ///      (computed by the caller via Utils.getBucketId).
+    ///      assignment would alias). Each bucket's fair leg is quoted at its own average remaining
+    ///      tenor — the tenor poolBounds / calculateTotalUnrealizedPnL quote the live bucket at before
+    ///      and after the exit — so the fair delta is exactly what the fair share price releases. One
+    ///      common quote would leave the with-bucket's tenor mis-mark (second order in the
+    ///      intra-bucket entry dispersion) as a step in the fair price at the exit. ctx.bucketId is
+    ///      the swap's sub-bucket (computed by the caller via Utils.getBucketId).
     /// @return accruedPnL The marginal delta of the accrued-only netted mark (mint/burn basis).
     /// @return fairPnL The marginal delta of the fair netted mark (getPoolSharePrice basis).
+    /// @return quotesLive False when a per-bucket tenor quote could not be read (deltas are then 0).
     function _swapMarginalMtmPnL(
         Types.Market storage market,
         Types.SwapPosition storage swap,
         mapping(uint256 => Types.Bucket) storage buckets,
         Types.RateConvention convention,
         EarlyExitVestCtx memory ctx
-    ) internal view returns (int256 accruedPnL, int256 fairPnL) {
+    ) internal view returns (int256 accruedPnL, int256 fairPnL, bool quotesLive) {
         Types.Bucket memory without = buckets[ctx.bucketId]; // swap already removed by settleSwap
         Types.Bucket memory with_ = buckets[ctx.bucketId]; // independent copy; re-add this swap's terms below
+        _addSwapTerms(with_, swap, convention, ctx);
 
+        (int256 rateWith, int256 rateWithout, bool live) =
+            _bucketTenorRates(market, with_, without, convention, ctx.projectedRate);
+        if (!live) return (0, 0, false);
+        (int256 accWith, int256 fairWith) = _markActiveBucket(with_, market, convention, ctx, rateWith);
+        (int256 accWithout, int256 fairWithout) = _markActiveBucket(without, market, convention, ctx, rateWithout);
+        return (accWith - accWithout, fairWith - fairWithout, true);
+    }
+
+    /// @dev The swap's own conservative mark, min(accrued, fair), from a one-member bucket of its
+    ///      terms with the fair leg projected at `projectedRate`. At the swap's own remaining-tenor
+    ///      quote this is _swapMarginalMtmPnL's value when the swap is its bucket's sole member.
+    function _ownMark(
+        Types.Market storage market,
+        Types.SwapPosition storage swap,
+        Types.RateConvention convention,
+        EarlyExitVestCtx memory ctx,
+        int256 projectedRate
+    ) internal view returns (int256) {
+        Types.Bucket memory own;
+        _addSwapTerms(own, swap, convention, ctx);
+        (int256 accrued, int256 fair) = _markActiveBucket(own, market, convention, ctx, projectedRate);
+        return fair < accrued ? fair : accrued;
+    }
+
+    /// @dev Re-adds the swap's weighted terms and PRE-settlement caps to `with_` in memory.
+    function _addSwapTerms(
+        Types.Bucket memory with_,
+        Types.SwapPosition storage swap,
+        Types.RateConvention convention,
+        EarlyExitVestCtx memory ctx
+    ) internal view {
         uint256 notional = swap.notionalAmount;
         int256 lpRate = swap.baseRate; // the banding/moment key — see Utils.lpRateOf
         with_.lpNotional += notional;
@@ -244,13 +364,78 @@ library PoolInternalsLib {
         // Restore the pre-settlement collateral so the caps match the live bucket at deposit time.
         with_.totalBuyerCollateral += ctx.originalBuyerCollateral;
         with_.totalPoolBacking += ctx.originalPoolBacking;
-
-        (int256 accWith, int256 fairWith) = _markActiveBucket(with_, market, convention, ctx);
-        (int256 accWithout, int256 fairWithout) = _markActiveBucket(without, market, convention, ctx);
-        return (accWith - accWithout, fairWith - fairWithout);
     }
 
-    /// @dev Marks a bucket as an active (unexpired) bucket at ctx.projectedRate/effectiveIndex on
+    /// @dev Base quotes for the two reconstructed buckets at their own average remaining tenors.
+    ///      Sole member: the with-bucket IS the exiting swap, so its quote is `exitRate`, and the
+    ///      empty survivor bucket marks to zero at any rate — no oracle read. Otherwise one batched
+    ///      read. Every failure — revert, isValid false, short array, out-of-bounds reading, negative
+    ///      quote on a Cumulative market — returns live == false; the caller chooses between revert
+    ///      (early exit) and the own-mark fallback (liquidation). Each external call sits in its own
+    ///      try: a revert inside a success block is not caught, so nothing that can revert runs there.
+    function _bucketTenorRates(
+        Types.Market storage market,
+        Types.Bucket memory with_,
+        Types.Bucket memory without,
+        Types.RateConvention convention,
+        int256 exitRate
+    ) internal view returns (int256 rateWith, int256 rateWithout, bool live) {
+        if (without.lpNotional == 0) return (exitRate, exitRate, true);
+        uint256[] memory tenors = new uint256[](2);
+        tenors[0] = _bucketTenor(with_, market.swapTerm);
+        tenors[1] = _bucketTenor(without, market.swapTerm);
+        address oracle = market.baseSwapRateOracle;
+        int256[] memory raw;
+        try ITenorRateOracle(oracle).getRates(tenors) returns (int256[] memory rates, bool isValid) {
+            if (!isValid || rates.length != 2) return (0, 0, false);
+            raw = rates;
+        } catch {
+            return (0, 0, false);
+        }
+        uint8 dec;
+        try ITenorRateOracle(oracle).decimals() returns (uint8 d) {
+            dec = d;
+        } catch {
+            return (0, 0, false);
+        }
+        bool ok;
+        (rateWith, ok) = _normalizeInBounds(raw[0], dec);
+        if (!ok) return (0, 0, false);
+        (rateWithout, ok) = _normalizeInBounds(raw[1], dec);
+        if (!ok) return (0, 0, false);
+        if (convention == Types.RateConvention.Cumulative && (rateWith < 0 || rateWithout < 0)) return (0, 0, false);
+        live = true;
+    }
+
+    /// @dev Remaining tenor at the bucket's notional-weighted average entry time — the same
+    ///      derivation as BucketBoundsLib.poolBounds. PRECONDITION (vestSettlementJump's homogeneity
+    ///      gate): no member has matured, so the result is > 0.
+    function _bucketTenor(Types.Bucket memory b, uint256 swapTerm) internal view returns (uint256) {
+        uint256 avgEntry = b.weightedEntryTime / b.lpNotional;
+        uint256 elapsed = block.timestamp > avgEntry ? block.timestamp - avgEntry : 0;
+        return elapsed < swapTerm ? swapTerm - elapsed : 0;
+    }
+
+    /// @dev Fail-soft WAD normalization under the same bounds as Utils.tryNormalizeRateInBounds,
+    ///      which this leaf cannot link. Never reverts: the pre-scale magnitude check keeps the
+    ///      widening multiply in range.
+    function _normalizeInBounds(int256 rate, uint8 decimals) internal pure returns (int256 wad, bool ok) {
+        if (decimals > SwapFormulas.MAX_RATE_ORACLE_DECIMALS) return (0, false);
+        if (decimals < 18) {
+            int256 scale = int256(10 ** (18 - decimals));
+            int256 maxRaw = int256(SwapFormulas.MAX_RATE_WAD) / scale;
+            if (rate > maxRaw || rate < -maxRaw) return (0, false);
+            wad = rate * scale;
+        } else if (decimals > 18) {
+            wad = rate / int256(10 ** (decimals - 18));
+        } else {
+            wad = rate;
+        }
+        if (wad > int256(SwapFormulas.MAX_RATE_WAD) || wad < -int256(SwapFormulas.MAX_RATE_WAD)) return (0, false);
+        ok = true;
+    }
+
+    /// @dev Marks a bucket as an active (unexpired) bucket at `projectedRate` / ctx.effectiveIndex on
     ///      both bases from one shared prelude — one call site so both legs of the marginal delta
     ///      go through the same code. calculateBucketNettedDual is internal — its dispatch compiles
     ///      in and both marks share one prelude per bucket (its leg assembly still delegatecalls
@@ -264,13 +449,14 @@ library PoolInternalsLib {
         Types.Bucket memory b,
         Types.Market storage market,
         Types.RateConvention convention,
-        EarlyExitVestCtx memory ctx
+        EarlyExitVestCtx memory ctx,
+        int256 projectedRate
     ) internal view returns (int256 accrued, int256 fair) {
         return SwapFormulas.calculateBucketNettedDual(
             b,
             market.swapTerm,
             market.rateType,
-            ctx.projectedRate,
+            projectedRate,
             ctx.effectiveIndex,
             0, // expiryRateDuration 0 = active bucket (swap is live at early exit / liquidation)
             convention,
@@ -394,20 +580,30 @@ library PoolInternalsLib {
     ///      supersets of the survivor set is still a superset, so containment — the one invariant
     ///      the whole bounds stack rests on — is preserved even if the certified half is somehow
     ///      mis-sized. Every rounding step is OUTWARD (variance up via a memberCount pad + ceil
-    ///      scale-back, μ² down via floored μ, √ and ratio up via ceil), so `half` is an upper
-    ///      bound on the true half-width; a too-wide box only forgoes tightening, never breaks
-    ///      containment. The certified interval can never invert the box in-sync: μ is a weighted
-    ///      mean of member values that all lie inside the stale box, so max(staleLo, lo) ≤ μ ≤
-    ///      min(staleHi, hi). Narrowing casts are range-guarded with SKIP semantics (see below) so
-    ///      even a desynced bound degrades to "no tightening", never truncation or a revert.
+    ///      scale-back, μ² down via floored μ, var·(N−nMin)/nMin ceiled under one ceiled root), so
+    ///      `half` is an upper bound on the true half-width; a too-wide box only forgoes
+    ///      tightening, never breaks containment. For two survivors the bound is attained by the
+    ///      lighter member, so the single root certifies that member's side exactly. The certified
+    ///      interval can never invert the box in-sync: μ is a weighted mean of member values that
+    ///      all lie inside the stale box, so max(staleLo, lo) ≤ μ ≤ min(staleHi, hi). Narrowing
+    ///      casts are range-guarded with SKIP semantics (see below) so even a desynced bound
+    ///      degrades to "no tightening", never truncation or a revert.
     ///
-    ///      SCALE. `half = ceilSqrt(varScaled)·ceilSqrt(ratio)` keeps both factors ≤ ~2^100 for any
-    ///      reachable inputs, so the product never overflows and the function never reverts on the
-    ///      removal path (a revert here would brick settlement/liquidation). Certifies lpRate,
+    ///      SCALE. The half-width never reverts on the removal path (a revert here would brick
+    ///      settlement/liquidation): see _rootScaledUp. Certifies lpRate,
     ///      entryIndex, entryTime, the merged fee sum, and the cap surplus — every box dimension
     ///      the danger gate and the bracket corners read (the fee axis is unbanded — see
     ///      Types.Bucket — so it is the axis a departed extreme reaches without any rate
     ///      dispersion at all).
+    ///
+    ///      KNOWN LIMITATION. The certified interval is symmetric about μ and its half-width is
+    ///      set by the LIGHTEST survivor, so it recovers a departed extreme only on the side that
+    ///      member holds. A departed member beyond the heavier survivors' side leaves its corner in
+    ///      the box until the bucket empties, and once a buyer cap can bind the bracket prices the
+    ///      whole bucket toward that stale corner: survivor exits are under-paid (burn) and
+    ///      deposits over-charged (mint). Conservative for the pool, never an overpayment.
+    ///      Accepted: recovering it needs per-member state. Measured cost is zero in calm markets
+    ///      and up to a few percent of an exiting LP's claim in volatile ones, growing with term.
     ///
     ///      Verified: BucketCertifiedTighten.t.sol (differential containment fuzz over random
     ///      open/remove/liquidate sequences incl. whale+minnow weightings) + the end-to-end tax
@@ -463,8 +659,8 @@ library PoolInternalsLib {
         // inequality over the k survivors' notionals, every survivor's notional ≥ μ − σ·√(k−1),
         // and sumNotionalSq subtracts exactly on removal. Both are sound lower bounds on the
         // surviving minimum (every survivor was once added), so their max is too. Rounding keeps
-        // the bound LOW (μ floored; σ² and √(k−1) ceiled — _certHalf at scale 1 with the divisor k
-        // is exactly this shape): understating nMin only loosens the envelope, never breaks
+        // the bound LOW (μ floored; σ²·(k−1) ceiled under one ceiled root — _certHalf at scale 1
+        // with the divisor k is exactly this shape): understating nMin only loosens the envelope, never breaks
         // containment. PRECONDITION: sumNotionalSq covers every current member — guaranteed from
         // genesis; a logic upgrade introducing the moment onto occupied buckets must keep the
         // sumNotionalSq == 0 gate and drain MIXED (partially-covered) buckets before trusting it.
@@ -482,19 +678,16 @@ library PoolInternalsLib {
                 && bucket.sumNotionalSq >= (n * n) / memberCount
         ) {
             uint256 muN = n / memberCount;
-            uint256 samHalf = _certHalf(
-                bucket.sumNotionalSq, muN, memberCount, 0, 1, Math.sqrt(memberCount - 1, Math.Rounding.Ceil)
-            );
+            uint256 samHalf = _certHalf(bucket.sumNotionalSq, muN, memberCount, 0, 1, memberCount - 1, 1);
             uint256 samMin = muN > samHalf ? muN - samHalf : 0;
             if (samMin > nMin) nMin = samMin;
         }
         // Nothing to certify: empty bucket (caller zeroes it), or desynced aggregates (SKIP, keep
-        // the stale box). nMin == n collapses the box to μ via ratio = 0 — the single-survivor /
-        // uniform-notional exact point.
+        // the stale box). nMin == n collapses the box to μ via a zero ratio numerator — the
+        // single-survivor / uniform-notional exact point.
         if (n == 0 || nMin == 0 || nMin > n) return;
-        // ratio = ceil((N − nMin) / nMin); zero when one member holds the whole notional (box → μ).
-        uint256 ratio = n > nMin ? Math.ceilDiv(n - nMin, nMin) : 0;
-        uint256 sqrtRatio = Math.sqrt(ratio, Math.Rounding.Ceil);
+        // Samuelson ratio (N − nMin) / nMin, carried as a fraction into each axis's single root.
+        uint256 rNum = n - nMin;
 
         // Tighten-only updates. Every narrowing cast is range-guarded with SKIP semantics: an
         // out-of-range bound is only reachable through moment desync, and the safe response is
@@ -505,7 +698,7 @@ library PoolInternalsLib {
         // lpRate (signed): μ and half in WAD-rate units. scale = WAD (weightedLpRateSq ÷ WAD).
         {
             int256 mu = bucket.weightedLpRate / SwapFormulas.safeCast(n);
-            uint256 half = _certHalf(bucket.weightedLpRateSq, SwapFormulas.abs(mu), n, memberCount, WAD, sqrtRatio);
+            uint256 half = _certHalf(bucket.weightedLpRateSq, SwapFormulas.abs(mu), n, memberCount, WAD, rNum, nMin);
             int256 lo = mu - SwapFormulas.safeCast(half);
             int256 hi = mu + SwapFormulas.safeCast(half);
             if (lo > int256(bucket.minLpRate) && lo <= int256(type(int128).max)) bucket.minLpRate = int128(lo);
@@ -514,16 +707,16 @@ library PoolInternalsLib {
         // entryIndex (unsigned): scale = INITIAL_INDEX (weightedIndexSq ÷ INITIAL_INDEX).
         {
             uint256 mu = bucket.weightedEntryIndex / n;
-            uint256 half = _certHalf(bucket.weightedIndexSq, mu, n, memberCount, SwapFormulas.INITIAL_INDEX, sqrtRatio);
+            uint256 half = _certHalf(bucket.weightedIndexSq, mu, n, memberCount, SwapFormulas.INITIAL_INDEX, rNum, nMin);
             uint256 lo = mu > half ? mu - half : 0;
             uint256 hi = mu + half;
             if (lo > uint256(bucket.minEntryIndex) && lo <= type(uint112).max) bucket.minEntryIndex = uint112(lo);
             if (hi < uint256(bucket.maxEntryIndex) && hi <= type(uint112).max) bucket.maxEntryIndex = uint112(hi);
         }
-        // entryTime (unsigned): scale = 1 (weightedTimeSq is the raw square sum).
+        // entryTime (unsigned): raw moments (scale 1) through the fused form — see _certHalfRaw.
         {
             uint256 mu = bucket.weightedEntryTime / n;
-            uint256 half = _certHalf(bucket.weightedTimeSq, mu, n, memberCount, 1, sqrtRatio);
+            uint256 half = _certHalfRaw(bucket.weightedTimeSq, bucket.weightedEntryTime, n, rNum, nMin);
             uint256 lo = mu > half ? mu - half : 0;
             uint256 hi = mu + half;
             if (lo > uint256(bucket.minEntryTime) && lo <= type(uint40).max) bucket.minEntryTime = uint40(lo);
@@ -540,7 +733,7 @@ library PoolInternalsLib {
             uint256 feeLinear = bucket.weightedUtilFee + bucket.weightedRiskPremium;
             if (bucket.weightedFeeSq != 0 || feeLinear == 0) {
                 uint256 mu = feeLinear / n;
-                uint256 half = _certHalf(bucket.weightedFeeSq, mu, n, memberCount, WAD, sqrtRatio);
+                uint256 half = _certHalf(bucket.weightedFeeSq, mu, n, memberCount, WAD, rNum, nMin);
                 uint256 lo = mu > half ? mu - half : 0;
                 uint256 hi = mu + half;
                 if (lo > uint256(bucket.minFeeSum) && lo <= type(uint128).max) bucket.minFeeSum = uint128(lo);
@@ -557,7 +750,7 @@ library PoolInternalsLib {
         {
             if (bucket.weightedCapSurplusSq != 0 || bucket.weightedCapSurplus == 0) {
                 uint256 mu = bucket.weightedCapSurplus / n;
-                uint256 half = _certHalf(bucket.weightedCapSurplusSq, mu, n, memberCount, WAD, sqrtRatio);
+                uint256 half = _certHalf(bucket.weightedCapSurplusSq, mu, n, memberCount, WAD, rNum, nMin);
                 uint256 lo = mu > half ? mu - half : 0;
                 uint256 hi = mu + half;
                 if (lo > uint256(bucket.minCapSurplus) && lo <= type(uint128).max) bucket.minCapSurplus = uint128(lo);
@@ -567,19 +760,22 @@ library PoolInternalsLib {
     }
 
     /// @dev Outward-rounded Samuelson half-width for one dimension. `wSecond` is Σ nᵢ·xᵢ²/scale;
-    ///      `absMu` is |μ| in native units; `sqrtRatio` = ceilSqrt((N−nMin)/nMin). Returns an UPPER
-    ///      bound on σ·√((N−nMin)/nMin): E[x²] is scaled back up with a +memberCount pad (covers the
-    ///      per-term ÷scale floor loss) and Ceil rounding; μ² uses the floored μ (understates → var
-    ///      overstated); ceilSqrt(var)·sqrtRatio ≥ √(var·ratio). Never reverts (both √ factors are
-    ///      ≤ ~2^100 for reachable inputs, product ≤ ~2^200). Also reused equal-weighted for the
-    ///      survivor-min notional bound: scale 1, divisor `n` = memberCount, sqrtRatio = ceilSqrt(k−1).
+    ///      `absMu` is |μ| in native units; the ratio (N−nMin)/nMin arrives as `rNum`/`rDen`.
+    ///      Returns an UPPER bound on σ·√(rNum/rDen): E[x²] is scaled back up with a +memberCount
+    ///      pad (covers the per-term ÷scale floor loss) and Ceil rounding; μ² uses the floored μ
+    ///      (understates → var overstated); the root is _rootScaledUp's. Also reused equal-weighted
+    ///      for the survivor-min notional bound: scale 1, divisor `n` = memberCount, ratio (k−1)/1.
+    ///      Not for the entry-time axis: there the floored-μ² overstatement (~2·μ·frac(μ), ~1e9 s²
+    ///      at an epoch-scale μ) dwarfs any real Var(t), so that axis takes _certHalfRaw. The
+    ///      notional bound's equivalent loss is dust against notional-scale variance.
     function _certHalf(
         uint256 wSecond,
         uint256 absMu,
         uint256 n,
         uint256 memberCount,
         uint256 scale,
-        uint256 sqrtRatio
+        uint256 rNum,
+        uint256 rDen
     ) internal pure returns (uint256) {
         // E[x²] ≥ true, scaled back to native² units with a per-term floor-loss pad.
         uint256 e2 = scale == 1
@@ -587,9 +783,43 @@ library PoolInternalsLib {
             : Math.mulDiv(wSecond + memberCount, scale, n, Math.Rounding.Ceil);
         uint256 muSq = absMu * absMu; // floored μ ⇒ understates μ² ⇒ overstates var (outward)
         if (e2 <= muSq) return 0; // degenerate / rounding — collapse to the mean (still ∩ stale box)
-        uint256 varUp = e2 - muSq;
-        // ceilSqrt(a)*ceilSqrt(b) >= sqrt(a*b), so the ceil-rounded factors keep the bound outward.
-        return Math.sqrt(varUp, Math.Rounding.Ceil) * sqrtRatio;
+        return _rootScaledUp(e2 - muSq, rNum, rDen);
+    }
+
+    /// @dev Outward Samuelson half-width from RAW (unscaled) moments: `wFirst` = Σ nᵢ·xᵢ,
+    ///      `wSecond` = Σ nᵢ·xᵢ². Var is fused as (wSecond − wFirst²/n)/n, which is exactly
+    ///      translation-invariant — shifting every xᵢ by a constant adds only integer terms inside
+    ///      the one floor — so the magnitude of μ costs nothing. Outward: wFirst²/n floored
+    ///      (subtrahend understated), the final division ceiled, the root is _rootScaledUp's.
+    ///      Never reverts: wFirst² ≤ n·wSecond (Cauchy–Schwarz; the guard covers equality) and
+    ///      wFirst²/n ≤ n·x_max², which fits whenever wSecond does.
+    function _certHalfRaw(
+        uint256 wSecond,
+        uint256 wFirst,
+        uint256 n,
+        uint256 rNum,
+        uint256 rDen
+    ) internal pure returns (uint256) {
+        uint256 sqOverN = Math.mulDiv(wFirst, wFirst, n);
+        if (wSecond <= sqOverN) return 0;
+        return _rootScaledUp(Math.ceilDiv(wSecond - sqOverN, n), rNum, rDen);
+    }
+
+    /// @dev ceilSqrt(⌈v·num/den⌉) ≥ √(v·num/den): ONE outward root of the 512-bit product, so the
+    ///      half-width carries no per-factor ceiling (ceilSqrt(⌈num/den⌉) can nearly double the
+    ///      root of a ratio just above an integer). The split form ceilSqrt(v)·ceilSqrt(⌈num/den⌉)
+    ///      — also outward, each factor ≤ 2^128 — takes over only when v·num/den may not fit
+    ///      uint256, i.e. at half-widths beyond 2^127, past any reachable box width. Its product
+    ///      overflows only when both v and num/den exceed (2^128 − 1)², which needs a bucket
+    ///      notional near 2^256. Precondition: den > 0.
+    function _rootScaledUp(uint256 v, uint256 num, uint256 den) internal pure returns (uint256) {
+        if (v == 0 || num == 0) return 0;
+        uint256 q = num / den;
+        // v·num/den < v·(q+1), so the guard keeps the ceiled quotient inside uint256.
+        if (q < type(uint256).max && v <= type(uint256).max / (q + 1)) {
+            return Math.sqrt(Math.mulDiv(v, num, den, Math.Rounding.Ceil), Math.Rounding.Ceil);
+        }
+        return Math.sqrt(v, Math.Rounding.Ceil) * Math.sqrt(Math.ceilDiv(num, den), Math.Rounding.Ceil);
     }
 
 }

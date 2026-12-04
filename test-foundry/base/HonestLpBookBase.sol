@@ -74,7 +74,7 @@ abstract contract HonestLpBookBase is BaseTest {
             address(refO), address(fixedO), address(floatO), address(token),
             leverage, TERM, 0.01e18, 0.7e18, 0, true, 0, 0.05e18, NBUCK, BI,
             address(0), address(0), false, 1,
-            conv, address(0), type(uint256).max, type(uint256).max
+            conv, 0, false, address(0), type(uint256).max, type(uint256).max
         );
         _fund(buyer, 100_000_000e6);
         _fund(lp, lpSupply);

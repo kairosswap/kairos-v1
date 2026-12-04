@@ -155,21 +155,20 @@ abstract contract BaseUpgradableOracleWrapper is Ownable2Step, ERC165, IOracleMe
     // ============ Keeper poke (forwarded to downstream) ============
 
     /// @notice Forwards a permissionless keeper poke to the active downstream oracle.
-    /// @dev Reverts with `DownstreamNotPokeable` (rather than silently succeeding) when the
-    ///      downstream does not advertise `IPokeable`. Best-effort callers poke via a
-    ///      low-level call and roll back their cooldown bookkeeping on a revert
-    ///      (`OraclePokeLib.poke`), so a no-op forward no longer consumes the poke window and
-    ///      cannot starve a later pokeable downstream. Reverting also keeps the
-    ///      original protections: the selector never blindly reaches a non-pokeable downstream,
-    ///      and the gate is robust across timelocked downstream swaps (the wrapper advertises
-    ///      `IPokeable` unconditionally so the caller's cache stays correct). Not gated by
-    ///      `emergencyCutoff`: a poke only refreshes the downstream's own internal state.
+    /// @dev Pure passthrough: the wrapper advertises `IPokeable` exactly when the active
+    ///      downstream does (see `supportsInterface`), and callers probe that live. The
+    ///      guard here is the last line of defence for a caller that decided to poke before
+    ///      a downstream swap landed: it reverts `DownstreamNotPokeable` (which
+    ///      `OraclePokeLib.poke` treats as a completed no-op) rather than letting the
+    ///      selector blindly reach an unrelated function on a non-pokeable downstream. Not
+    ///      gated by `emergencyCutoff`: a poke only refreshes the downstream's own internal
+    ///      state.
     function poke() external {
         if (!_downstreamSupportsPoke()) revert DownstreamNotPokeable();
         IPokeable(downstream).poke();
     }
 
-    /// @dev Bounded-gas low-level staticcall, mirroring `OraclePokeLib.registerPokeable`.
+    /// @dev Bounded-gas low-level staticcall, mirroring `OraclePokeLib.supportsPoke`.
     ///      Any of these is treated as not pokeable (without reverting):
     ///      revert / OOG within the 30k cap, returndata length != 32, non-canonical
     ///      bool encoding, EOA, or any other malformed response. The high-level
@@ -278,6 +277,11 @@ abstract contract BaseUpgradableOracleWrapper is Ownable2Step, ERC165, IOracleMe
     ///      cutoff a true emergency lever: it produces a stable `(…, false)` regardless
     ///      of downstream state, including a downstream that has started reverting —
     ///      the exact failure mode an operator engages the cutoff to contain.
+    ///
+    ///      On a SpotRate/SpotCompoundRate reference slot, once the index has been cached
+    ///      at timestamp `T`, the cutoff does not block further operations at `T` (they
+    ///      reuse the cached index without reading `getRate()`); it takes effect once
+    ///      `block.timestamp` advances.
     function engageEmergencyCutoff() external onlyOwner {
         if (upgradabilityRenounced) revert Renounced();
         if (emergencyCutoff) revert CutoffAlreadyEngaged();
@@ -392,13 +396,11 @@ abstract contract BaseUpgradableOracleWrapper is Ownable2Step, ERC165, IOracleMe
         override(ERC165)
         returns (bool)
     {
-        // IPokeable is advertised unconditionally so OraclePokeLib's cache stays
-        // correct across downstream upgrades — a wrapper whose downstream becomes
-        // pokeable post-creation is still cached as pokeable, and `poke()` itself
-        // gates on the current downstream's actual support, reverting
-        // `DownstreamNotPokeable` so best-effort callers roll back cleanly.
+        // Passthrough: `IPokeable` is advertised exactly when the active downstream
+        // advertises it, so a wrapper never claims a capability its downstream lacks and
+        // a timelocked downstream swap changes the answer the moment it activates.
         return interfaceId == type(IOracleMetadata).interfaceId
-            || interfaceId == type(IPokeable).interfaceId
+            || (interfaceId == type(IPokeable).interfaceId && _downstreamSupportsPoke())
             || super.supportsInterface(interfaceId);
     }
 

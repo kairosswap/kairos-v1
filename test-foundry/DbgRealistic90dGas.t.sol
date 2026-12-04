@@ -56,7 +56,7 @@ contract DbgRealistic90dGas is BaseTest {
             address(refO), address(fixedO), address(floatO), address(token),
             2e18, TERM, 0.01e18, 0.9e18, 0, true, 0, 0.05e18, NBUCK, BI,
             address(0), address(0), false, 1,
-            Types.RateConvention.Cumulative, address(0), type(uint256).max, type(uint256).max
+            Types.RateConvention.Cumulative, 0, false, address(0), type(uint256).max, type(uint256).max
         );
         _fund(incumbent, POOL);
         vm.prank(incumbent);

@@ -126,9 +126,24 @@ contract SwapCore is SwapEvents, ReentrancyGuard {
     ///         full mechanism. Written by Utils under DELEGATECALL; subtracted from every NAV read.
     mapping(bytes32 => Types.VestingReserve) internal vestingReserve;
 
+    /// @notice Per-market cap on how fast buys can lock LP collateral. See Types.BuyRateLimit.
+    mapping(bytes32 => Types.BuyRateLimit) public buyRateLimit;
+
+    /// @notice Per-market early-exit payout cap, fixed at createMarket. When true, an early exit pays
+    ///         at most the buyer's collateral + bounty and the pool retains any buyer-favorable net
+    ///         (see Utils.calculateEarlyExitSettlement). False (the default) pays the net less the fee.
+    mapping(bytes32 => bool) public earlyExitGainCapped;
+
     /// @notice EMA horizon for utilization-fee seasoning. Candidate for a timelocked param.
     /// @dev Public so Views reads the live window rather than hardcoding a copy that could drift.
     uint256 public constant UTIL_AVG_WINDOW = 1 hours;
+
+    /// @notice Logic release number, read through the store. The launch implementation has no such
+    ///         getter: a reverting call means version 1. Each upgrade returns exactly one more than the
+    ///         implementation it replaces (docs/UPGRADE_SAFETY.md).
+    function CORE_VERSION() external pure returns (uint256) {
+        return 2;
+    }
 
     // ============ Constructor ============
 
@@ -140,7 +155,7 @@ contract SwapCore is SwapEvents, ReentrancyGuard {
     // ============ Modifiers ============
 
     modifier marketOwner(bytes32 marketId) {
-        if (!markets[marketId].exists) revert Errors.E300();
+        _requireMarket(marketId);
         if (markets[marketId].marketOwner != msg.sender) revert Errors.E202();
         _;
     }
@@ -181,6 +196,8 @@ contract SwapCore is SwapEvents, ReentrancyGuard {
      * @dev swapToken must be a standard ERC20. Fee-on-transfer and rebasing tokens
      *      are NOT supported — protocol accounting assumes `transferFrom(amount)`
      *      results in exactly `amount` received, and that balances only change via transfers.
+     *      Transfer-callback (ERC777-class) tokens are NOT supported either — `transfer()` must
+     *      not hand control to the recipient; see Utils._transferOrEscrow.
      * @param leverageMultiplier Leverage multiplier (WAD, uint64): scales base leverage. 1e18 = no change, 2e18 = 2x leverage
      * @param swapTerm Duration of swaps in seconds (uint32)
      * @param utilFeeSlopeWad Slope of the linear utilization fee region (WAD)
@@ -190,7 +207,10 @@ contract SwapCore is SwapEvents, ReentrancyGuard {
      * @param earlyExitFee Fee charged on early exit (WAD)
      * @param liquidationIncentive Bonus paid to liquidators (WAD)
      * @param numBuckets Number of time buckets for P&L tracking
-     * @param bucketInterval Duration of each bucket in seconds
+     * @param bucketInterval Duration of each bucket in seconds. Above swapTerm / leverage, two
+     *        same-band swaps more than swapTerm / leverage apart bracket their bucket on flat rates
+     *        with every member solvent: LP exits pay a burn discount and vault forced exits refuse
+     *        (E421) until those swaps leave.
      * @param fixedRiskPremiumOracle Oracle for the BUY_FIXED market risk premium
      * @param floatingRiskPremiumOracle Oracle for the BUY_FLOATING market risk premium
      * @param lpWhitelistEnabled Whether LP deposits require whitelist approval
@@ -199,6 +219,12 @@ contract SwapCore is SwapEvents, ReentrancyGuard {
      *        side falls below it, which keeps dust positions out of the market.
      * @param rateConvention How the reference rate oracle provides index data (Cumulative, SpotRate,
      *        or SpotCompoundRate)
+     * @param buyRateLimitWad Buy-rate limit both sides start with: the WAD fraction of the seasoned pool
+     *        buys may lock per SwapFormulas.BUY_RATE_WINDOW (0 = disabled, above 1e18 reverts E732). A
+     *        fresh pool's seasoned total starts at zero, so the budget ramps in as the first deposit seasons.
+     *        The market owner tunes it afterwards via setBuyRateLimit. See Types.BuyRateLimit.
+     * @param capEarlyExitGain If true, an early exit on either side pays at most the buyer's collateral +
+     *        bounty, so it can only cut losses (see earlyExitGainCapped). Immutable after creation.
      * @param expectedFeeToken Creation fee token the caller accepts (address(0) for ETH). If a
      *        non-zero fee is live and its token differs, reverts E154. Ignored when the live fee
      *        amount is zero. Binds the transaction to a fee configuration so calldata signed
@@ -230,6 +256,8 @@ contract SwapCore is SwapEvents, ReentrancyGuard {
         bool lpWhitelistEnabled,
         uint88 minCollateral,
         Types.RateConvention rateConvention,
+        uint64 buyRateLimitWad,
+        bool capEarlyExitGain,
         address expectedFeeToken,
         uint256 maxFeeAmount,
         uint256 deadline
@@ -279,7 +307,8 @@ contract SwapCore is SwapEvents, ReentrancyGuard {
             riskPremiumOracle: fixedRiskPremiumOracle,
             lpWhitelistEnabled: lpWhitelistEnabled,
             minCollateral: minCollateral,
-            rateConvention: rateConvention
+            rateConvention: rateConvention,
+            earlyExitGainCapped: capEarlyExitGain
         });
 
         // Create floating params by copying base params and changing rateType
@@ -302,7 +331,8 @@ contract SwapCore is SwapEvents, ReentrancyGuard {
             riskPremiumOracle: floatingRiskPremiumOracle,
             lpWhitelistEnabled: lpWhitelistEnabled,
             minCollateral: minCollateral,
-            rateConvention: rateConvention
+            rateConvention: rateConvention,
+            earlyExitGainCapped: capEarlyExitGain
         });
 
         // Precompute both IDs (using unique nonces to ensure uniqueness)
@@ -323,6 +353,12 @@ contract SwapCore is SwapEvents, ReentrancyGuard {
         // ring also removes the profit that transient LP liquidity fed on. Runs after both single-slot probes
         // in _initializeMarket, which is where each side's quote SHAPE is already validated.
         Utils.enforceSharedBaseRing(fixedBaseSwapRateOracle, floatingBaseSwapRateOracle);
+
+        // Each side is its own pool with its own budget; 0 leaves both disabled (the storage default).
+        if (buyRateLimitWad != 0) {
+            _setBuyRateLimit(fixedMarketId, buyRateLimitWad);
+            _setBuyRateLimit(floatingMarketId, buyRateLimitWad);
+        }
 
         // --- Interactions (all external calls after state is finalized) ---
         // Deliver the creation fee to the multisig; if it can't receive (e.g. blacklist) forego
@@ -353,15 +389,16 @@ contract SwapCore is SwapEvents, ReentrancyGuard {
 
     /// @notice Returns the full LP position for an account in a market
     function getLpPosition(bytes32 marketId, address account) external view returns (Types.LpPosition memory) {
-        if (!markets[marketId].exists) revert Errors.E300();
+        _requireMarket(marketId);
         return lpPositions[marketId][account];
     }
 
     /**
      * @notice Withdraws LP collateral from a market pool
-     * @dev Burns the LP's shares proportionally and transfers the underlying tokens.
-     *      Only available for LPs; buyer collateral is returned automatically on settlement.
-     *      Reverts if the withdrawal would leave the pool under-collateralized.
+     * @dev Burns the LP's shares proportionally and transfers the underlying tokens. Pricing, the
+     *      profit-vest cap, the last-LP guards and the pool mutation live in VirtualShareLib.withdraw,
+     *      one burn implementation shared with withdrawCollateralWithValuation. Reverts if the
+     *      withdrawal would leave the pool under-collateralized.
      * @param marketId The market to withdraw from
      * @param amount Amount of collateral to withdraw in swap token decimals. Any value at or
      *        above the LP's full position value triggers a full withdrawal (redeeming all
@@ -386,169 +423,113 @@ contract SwapCore is SwapEvents, ReentrancyGuard {
         uint256 minCollateralOut,
         uint256 maxSharesToRedeem
     ) external nonReentrant returns (uint256) {
-        Types.Market storage market = markets[marketId];
-
         // Sender must be authorized to withdraw for the given LP.
         if (!_isSenderAuthorized(onBehalfOf)) revert Errors.E206();
         // Reject zero receiver — prevents accidental burns and produces a clear error.
         if (receiver == address(0)) revert Errors.E103();
-        // Market must exist.
-        if (!market.exists) revert Errors.E300();
+        VirtualShareLib.WithdrawResult memory r =
+            _withdraw(marketId, onBehalfOf, amount, minCollateralOut, maxSharesToRedeem, false, 0);
+        _payoutWithdrawal(marketId, onBehalfOf, receiver, r);
+        return r.amount;
+    }
+
+    /**
+     * @notice Withdraws the caller's own LP position and reports what remains, all off ONE
+     *         occupied-book valuation. Built for KairosMarketAdapter: the vault needs the position's
+     *         post-withdraw value in the same transaction, and a second scan on top of the
+     *         withdrawal's own does not fit the per-transaction gas cap at the occupancy ceiling.
+     *         Burns at exactly the price withdrawCollateral would.
+     * @dev With `permissionless` set, the forced-exit guards run before the burn on the same
+     *      valuation (E420 vest cap binding, E421 liquidation gap) and the value-conservation
+     *      check after it (E422, admitting up to `leakToleranceWad` of `amount`, floored at
+     *      1 ppm) — see VirtualShareLib.withdraw. An allocator-driven exit passes false and skips
+     *      them.
+     * @param marketId The market to withdraw from
+     * @param amount As in withdrawCollateral (`type(uint256).max` for a full exit)
+     * @param minCollateralOut Minimum collateral to receive; 0 disables
+     * @param maxSharesToRedeem Maximum LP shares the call may burn; 0 disables
+     * @param permissionless True when a third party triggered the exit (VaultV2.forceDeallocate)
+     * @param leakToleranceWad WAD fraction of `amount` a permissionless exit may forfeit to the
+     *        market's other LPs — the vault's forceDeallocatePenalty, which the forcer pays the
+     *        remaining depositors; ignored unless `permissionless`
+     * @return withdrawn Tokens transferred to the caller
+     * @return sharesRedeemed LP shares burned
+     * @return positionValue The caller's remaining shares at the fold's reported-mark bound: the
+     *         vesting-deducted burn price re-based on the post-burn totals, PLUS the position's
+     *         share of the spread the exact netted mark can sit above that basis and of the
+     *         dust-bucket width. Never below what getVirtualSharePrice(Conservative) reports for the
+     *         same shares — equal within the netting margin on a netted book, the bracket width
+     *         above it on a bracketed one. Bounding the mark from above is deliberate: a vault adapter books this
+     *         as the allocation its caps are checked against, and a cap checked against a lower
+     *         bound is not a cap. See VirtualShareLib.withdraw.
+     */
+    function withdrawCollateralWithValuation(
+        bytes32 marketId,
+        uint256 amount,
+        uint256 minCollateralOut,
+        uint256 maxSharesToRedeem,
+        bool permissionless,
+        uint256 leakToleranceWad
+    ) external nonReentrant returns (uint256 withdrawn, uint256 sharesRedeemed, uint256 positionValue) {
+        VirtualShareLib.WithdrawResult memory r = _withdraw(
+            marketId, msg.sender, amount, minCollateralOut, maxSharesToRedeem, permissionless, leakToleranceWad
+        );
+        _payoutWithdrawal(marketId, msg.sender, msg.sender, r);
+        return (r.amount, r.sharesRedeemed, r.positionValue);
+    }
+
+    /// @dev Shared entry checks + the library burn. E300/E415 stay in this contract so they remain in
+    ///      its ABI for name-based off-chain matchers.
+    function _withdraw(
+        bytes32 marketId,
+        address onBehalfOf,
+        uint256 amount,
+        uint256 minCollateralOut,
+        uint256 maxSharesToRedeem,
+        bool permissionless,
+        uint256 leakToleranceWad
+    ) private returns (VirtualShareLib.WithdrawResult memory) {
+        Types.Market storage market = markets[marketId];
+        _requireMarket(marketId);
         // Block LP operations when expired unsettled swaps exist (share price may be unreliable)
         _revertIfExpiredUnsettled(marketId, market.swapTerm);
-        // Amount must be greater than 0 (max sentinel is non-zero so always passes).
-        if (amount == 0) revert Errors.E400();
-
-        address swapToken = market.swapToken;
-        Types.Pool storage pool = market.pool;
-        uint256 withdrawalAmount;
-        uint256 sharePrice;
-        uint256 sharesToRedeem;
-        bool capApplied;
-
-        {
-            // Shares are debited from onBehalfOf
-            Types.LpPosition storage lpPos = lpPositions[marketId][onBehalfOf];
-
-            // 1-block vesting: prevent same-block deposit + withdraw (flash loan protection)
-            if (lpPos.lastDepositBlock == block.number) revert Errors.E413();
-
-            if (pool.totalShares == 0) revert Errors.E407();
-
-            // INVARIANT: lockedCollateral == 0 ⟹ no active swaps ⟹ all buckets empty
-            // ⟹ unrealizedPnL == 0 ⟹ share price reduces to totalCollateral / totalShares.
-            // _revertIfExpiredUnsettled above rules out the expired-unsettled edge case.
-            //
-            // Non-idle pools price through the oracle, so refresh the index first — a state
-            // mutation that must precede the read. getPoolBurnPrice then prices idle pools
-            // oracle-free and non-idle pools off the refreshed index; getLpValue reads the same
-            // function, so withdrawal and valuation never diverge. Burns use the fair mark floored
-            // at the accrued-only mark, so an exit ordered just before an executable pool-side
-            // liquidation cannot shift the crystallized loss onto the remaining LPs.
-            if (pool.lockedCollateral != 0) {
-                rateIndex.update(market.referenceRateOracle);
-            }
-            sharePrice = getPoolBurnPrice(marketId);
-
-            // ── Profit-vest enforcement ─────────────────────────────────────────
-            // While the position's vest window is active, cap the burn at
-            // `min(sharePrice, entryPrice)`. This neutralizes the deposit →
-            // oracle-update → withdraw NAV sandwich on LP shares.
-            //
-            // One-directional by design: the cap binds only when sharePrice is above
-            // the anchor. Below-anchor exits take the full loss — the vest is not a
-            // put option.
-            //
-            // Pricing is uniform across every share in the position. See
-            // `supplyCollateral` for the anchor-steady invariant that produces this
-            // behavior and the consequence for top-ups made while the cap is active.
-            if (block.timestamp < lpPos.vestEndTimestamp && sharePrice > lpPos.entryPrice) {
-                sharePrice = lpPos.entryPrice;
-                capApplied = true;
-            }
-
-            // Any amount >= the LP's full position value is treated as a full withdrawal.
-            // This lets callers pass type(uint256).max (or any overly-large value) without
-            // worrying about off-chain rounding or overflow, and removes the foot-gun where
-            // a slightly-stale computed amount would revert.
-            uint256 fullValue = Math.mulDiv(lpPos.shares, sharePrice, WAD);
-            if (amount >= fullValue) {
-                // Full withdrawal: redeem all of the LP's shares. Floor rounding on the
-                // amount (default mulDiv) favors the pool by leaving dust behind.
-                sharesToRedeem = lpPos.shares;
-                withdrawalAmount = fullValue;
-            } else {
-                // Partial withdrawal: caller specifies exact amount. Ceil rounding on shares
-                // favors the pool by burning at least enough shares to cover the amount.
-                // Because amount < fullValue here, sharesToRedeem <= lpPos.shares by construction.
-                sharesToRedeem = Math.mulDiv(amount, WAD, sharePrice, Math.Rounding.Ceil);
-                withdrawalAmount = amount;
-            }
-
-            // ── Last-LP guard ──────────────────────────────────────────────────
-            // `pool.totalShares` must not reach 0 while `lockedCollateral > 0`.
-            // Applies to both full (max sentinel) and partial withdrawals (partial
-            // can round into burning the final shares via Ceil).
-            if (pool.totalShares == sharesToRedeem) {
-                if (pool.lockedCollateral > 0) {
-                    // Active swaps: retain 1 share to keep pool accounting alive
-                    if (sharesToRedeem == 1) revert Errors.E416();
-                    sharesToRedeem -= 1;
-                    withdrawalAmount = Math.mulDiv(sharesToRedeem, sharePrice, WAD);
-                } else if (capApplied) {
-                    // Cap is active AND this would be a full last-LP exit on an
-                    // idle pool. Allowing the dust-sweep below would bypass the
-                    // cap (paying out pool.totalCollateral, which includes the
-                    // cap-protected surplus). Skipping the sweep would orphan the
-                    // surplus in a (totalShares == 0, totalCollateral > 0) state.
-                    // Neither is acceptable, so refuse the call — the LP can wait
-                    // for vest expiry, or do a partial withdrawal that leaves a
-                    // non-trivial share balance outstanding.
-                    revert Errors.E417();
-                } else if (vestingReserve[marketId].amount > 0
-                    && block.timestamp < vestingReserve[marketId].dripEnd) {
-                    // Undripped early-exit vesting is still withheld from NAV. A full last-LP exit
-                    // would zero totalShares while the reserve keeps decaying into NAV, orphaning
-                    // that value with no shares to own it. Refuse — the LP waits for it to fully
-                    // drip in (past dripEnd) or leaves shares outstanding via a partial withdrawal.
-                    // This condition is EXACTLY `vestingOutstanding > 0`: its ceil rounding keeps
-                    // >= 1 atom withheld until dripEnd, so the guard never fires over nothing.
-                    revert Errors.E419();
-                } else {
-                    // No active swaps, no cap: sweep all remaining collateral
-                    // (eliminates rounding dust on a clean last-LP exit).
-                    withdrawalAmount = pool.totalCollateral;
-                }
-            }
-
-            // Ensure shares to redeem is not zero.
-            if (sharesToRedeem == 0) revert Errors.E400();
-
-            // Share-burn slippage protection (amount-mode dual of minCollateralOut): revert if
-            // an adverse share-price move means satisfying `amount` would burn more shares than
-            // the caller authorized. 0 disables the cap. Checked after the last-LP guard, which
-            // can only lower sharesToRedeem, so this never rejects a guard-reduced burn.
-            if (maxSharesToRedeem != 0 && sharesToRedeem > maxSharesToRedeem) revert Errors.E418();
-
-            // Slippage protection: revert if less collateral received than caller expects
-            if (minCollateralOut > 0 && withdrawalAmount < minCollateralOut) revert Errors.E412();
-
-            // Ensure the collateral amount is not greater than the available collateral.
-            uint256 availableCollateral = totalLPAvailableCollateral(marketId);
-            if (withdrawalAmount > availableCollateral) revert Errors.E405();
-
-            // Update pool and LP position
-            // Fold the pre-withdrawal total into the EMA before it shrinks, so the EMA
-            // lags above spot and seasoned pricing reflects the real, reduced backing.
-            Utils.accrueUtilAvg(utilAcc[marketId], pool.totalCollateral, UTIL_AVG_WINDOW);
-            lpPos.shares -= sharesToRedeem;
-            pool.totalShares -= sharesToRedeem;
-            pool.totalCollateral -= withdrawalAmount;
-
-            // Ratchet the EMA DOWN to the post-withdrawal pool (clamp, never raise).
-            // Withdrawn liquidity is recognized instantly; without this the stale-high average
-            // would let a withdraw→redeposit cycle re-enter fresh liquidity as "already seasoned"
-            // and keep suppressing the utilization fee. The read-time min(EMA, spot) cannot catch
-            // this because the redeposit restores spot back up to the stale average.
-            if (utilAcc[marketId].avgTotalCollateral > pool.totalCollateral) {
-                utilAcc[marketId].avgTotalCollateral = pool.totalCollateral;
-            }
+        // Non-idle pools price through the oracle, so refresh the index before the burn quote reads
+        // it — and poke pokeable oracles while doing it, so organic LP activity keeps their rings
+        // fresh without a keeper (the entry-path poking every other entry point now does). Idle
+        // pools price oracle-free and are deliberately left alone.
+        //
+        // This refresh lives here rather than inside VirtualShareLib.withdraw because a library has
+        // no way to reach updateMarketRateIndex. Nothing between this call and the quote mutates the
+        // index, so the quote prices off exactly the same state it did when the update sat inline.
+        if (market.pool.lockedCollateral != 0) {
+            updateMarketRateIndex(marketId);
         }
-
-        IERC20(swapToken).safeTransfer(receiver, withdrawalAmount);
-
-        emit CollateralTokenWithdrawn(
-            marketId,
-            onBehalfOf,
-            msg.sender,
-            receiver,
-            withdrawalAmount,
-            sharesToRedeem,
-            sharePrice,
-            capApplied
+        return VirtualShareLib.withdraw(
+            market,
+            buckets[marketId],
+            rateIndex,
+            vestingReserve[marketId],
+            lpPositions[marketId][onBehalfOf],
+            utilAcc[marketId],
+            UTIL_AVG_WINDOW,
+            amount,
+            minCollateralOut,
+            maxSharesToRedeem,
+            permissionless,
+            leakToleranceWad
         );
+    }
 
-        return withdrawalAmount;
+    function _payoutWithdrawal(
+        bytes32 marketId,
+        address onBehalfOf,
+        address receiver,
+        VirtualShareLib.WithdrawResult memory r
+    ) private {
+        IERC20(markets[marketId].swapToken).safeTransfer(receiver, r.amount);
+        emit CollateralTokenWithdrawn(
+            marketId, onBehalfOf, msg.sender, receiver, r.amount, r.sharesRedeemed, r.sharePrice, r.capApplied
+        );
     }
 
     /**
@@ -607,19 +588,23 @@ contract SwapCore is SwapEvents, ReentrancyGuard {
      * @param collateralAmount Amount of collateral in swap token decimals
      * @param onBehalfOf The LP address to credit shares to
      * @param minSharesOut Minimum shares to receive (slippage protection). Use 0 for no check.
+     * @return sharesMinted LP shares credited to `onBehalfOf`
+     * @return positionValue `onBehalfOf`'s shares after the mint at the deposit fold's reported-mark bound
+     *         (VirtualShareLib.quoteDeposit): what a vault books as its allocation without a second
+     *         scan of the book, never below getVirtualSharePrice(Conservative) for the same shares
      */
     function supplyCollateral(
         bytes32 marketId,
         uint256 collateralAmount,
         address onBehalfOf,
         uint256 minSharesOut
-    ) external nonReentrant {
+    ) external nonReentrant returns (uint256 sharesMinted, uint256 positionValue) {
         Types.Market storage market = markets[marketId];
 
         // Deposits can only be initiated by the target or an authorized operator, because
         // the resulting lastDepositBlock update affects the target's next-block withdrawal.
         if (!_isSenderAuthorized(onBehalfOf)) revert Errors.E206();
-        if (!market.exists) revert Errors.E300();
+        _requireMarket(marketId);
         // Block LP operations when expired unsettled swaps exist (share price may be unreliable)
         _revertIfExpiredUnsettled(marketId, market.swapTerm);
         // Check per-market LP whitelist if enabled
@@ -630,8 +615,8 @@ contract SwapCore is SwapEvents, ReentrancyGuard {
         // Get token decimals and convert to WAD for internal calculations
         address swapToken = market.swapToken;
 
-        // Update rate index before calculating share price
-        uint256 oracleIndex = rateIndex.update(market.referenceRateOracle);
+        // Update rate index (and poke pokeable oracles) before calculating share price
+        uint256 oracleIndex = updateMarketRateIndex(marketId);
 
         // Refuse LP deposits when oracle index is at the floor. Cumulative oracles are
         // monotonically non-decreasing so this only affects SpotRate/SpotCompoundRate markets.
@@ -639,52 +624,43 @@ contract SwapCore is SwapEvents, ReentrancyGuard {
 
         // Get pool storage pointer
         Types.Pool storage pool = market.pool;
+        Types.LpPosition storage lpPos = lpPositions[marketId][onBehalfOf];
 
-        // Calculate shares to mint based on current MtM share price
-        uint256 sharesToMint;
+        // One delegatecall prices the deposit off the fused fold (computed in VirtualShareLib for
+        // SwapCore EIP-170 headroom): `sharePrice` is the BURN mark (min of the conservative
+        // lower-bound fair and accrued legs) driving the E414 floor guard and the profit-vest anchor
+        // below, so the anchor compares like-for-like with what a later withdrawal burns at;
+        // `mintPrice` is the ACCRUED-ONLY price at each bucket's conservative upper bound, undeducted
+        // for vesting. Accrued-basis minting means deposits transact on the basis liquidation
+        // executes at (no pre-liquidation capture); the upper bound means a netted-understated NAV
+        // cannot mint excess shares; no vesting deduction means a deposit pays full freight for
+        // pending drips. mintPrice >= the price the same shares burn at in every regime except the
+        // deliberate profit-locking one (projected gains accrue to all shares over time). An empty
+        // pool mints 1:1. `positionValue` is the position after the mint at the same fold's upper
+        // bound, for a caller that books it (KairosMarketAdapter) without a second scan.
         uint256 sharePrice;
         uint256 mintPrice;
+        (sharePrice, mintPrice, sharesMinted, positionValue) = VirtualShareLib.quoteDeposit(
+            market, buckets[marketId], rateIndex, vestingReserve[marketId], collateralAmount, lpPos.shares
+        );
 
-        if (pool.totalShares == 0) {
-            sharesToMint = collateralAmount;
-            sharePrice = WAD;
-            mintPrice = WAD;
-        } else {
-            // One delegatecall returns both prices (computed in VirtualShareLib for SwapCore EIP-170
-            // headroom): `sharePrice` is the BURN mark (min of the conservative lower-bound fair and
-            // accrued legs) driving the E414 floor guard and the profit-vest anchor below, so the
-            // anchor compares like-for-like with what a later withdrawal burns at; `mintPrice` is the
-            // ACCRUED-ONLY price at each bucket's conservative upper bound, undeducted for vesting.
-            // Accrued-basis minting means deposits transact on the basis liquidation executes at
-            // (no pre-liquidation capture); the upper bound means a netted-understated NAV cannot
-            // mint excess shares; no vesting deduction means a deposit pays full freight for pending
-            // drips. mintPrice >= the price the same shares burn at in every regime except the
-            // deliberate profit-locking one (projected gains accrue to all shares over time).
-            (sharePrice, mintPrice) = VirtualShareLib.poolMintAndAnchorPrices(
-                market, buckets[marketId], rateIndex, vestingReserve[marketId]
-            );
-
-            // Block deposits when the pool is at the underwater floor WITH active swaps: the share price
-            // is unreliable while swaps can still settle against the pool. At lockedCollateral == 0 the
-            // deposit is allowed even at the floor, incl. the wiped-pool case (totalCollateral == 0,
-            // totalShares > 0): dead shares share the deposit — WIPED-POOL CAVEAT in the natspec; keeps
-            // in-place recovery possible, but unattended callers must gate on getPoolMetrics themselves.
-            if (sharePrice == Utils.MIN_SHARE_PRICE && pool.lockedCollateral > 0) {
-                revert Errors.E414();
-            }
-
-            sharesToMint = Math.mulDiv(collateralAmount, WAD, mintPrice);
-
-            // Deposit too small for current share price
-            if (sharesToMint == 0) revert Errors.E400();
+        // Block deposits when the pool is at the underwater floor WITH active swaps: the share price
+        // is unreliable while swaps can still settle against the pool. At lockedCollateral == 0 the
+        // deposit is allowed even at the floor, incl. the wiped-pool case (totalCollateral == 0,
+        // totalShares > 0): dead shares share the deposit — WIPED-POOL CAVEAT in the natspec; keeps
+        // in-place recovery possible, but unattended callers must gate on getPoolMetrics themselves.
+        if (sharePrice == Utils.MIN_SHARE_PRICE && pool.lockedCollateral > 0) {
+            revert Errors.E414();
         }
 
+        // Deposit too small for current share price
+        if (sharesMinted == 0) revert Errors.E400();
+
         // Slippage protection: revert if fewer shares minted than caller expects
-        if (minSharesOut > 0 && sharesToMint < minSharesOut) revert Errors.E411();
+        if (minSharesOut > 0 && sharesMinted < minSharesOut) revert Errors.E411();
 
         // EFFECTS: Update state before external calls (CEI pattern)
         // Shares are credited to onBehalfOf
-        Types.LpPosition storage lpPos = lpPositions[marketId][onBehalfOf];
 
         // ── Profit-vest anchor ──────────────────────────────────────────────────
         // `entryPrice` caps what a subsequent `withdrawCollateral` can earn: while
@@ -738,7 +714,7 @@ contract SwapCore is SwapEvents, ReentrancyGuard {
                 // Share-weighted blend = sharePrice + the existing shares' weighted distance
                 // up to the old anchor. A single floored term keeps the result within
                 // [sharePrice, entryPrice] and rounds down in the pool's favor.
-                uint256 totalShares = lpPos.shares + sharesToMint;
+                uint256 totalShares = lpPos.shares + sharesMinted;
                 lpPos.entryPrice = sharePrice
                     + Math.mulDiv(lpPos.shares, lpPos.entryPrice - sharePrice, totalShares);
             }
@@ -769,9 +745,9 @@ contract SwapCore is SwapEvents, ReentrancyGuard {
         // liquidity as if aged. Mirrors the withdrawal clamp.
         _accrueUtilAvgPreMutation(marketId, pool);
 
-        lpPos.shares += sharesToMint;
+        lpPos.shares += sharesMinted;
         lpPos.lastDepositBlock = uint64(block.number);
-        pool.totalShares += sharesToMint;
+        pool.totalShares += sharesMinted;
         pool.totalCollateral += collateralAmount;
 
         // INTERACTIONS: External calls last (CEI pattern)
@@ -784,7 +760,7 @@ contract SwapCore is SwapEvents, ReentrancyGuard {
             onBehalfOf,
             msg.sender,
             collateralAmount,
-            sharesToMint,
+            sharesMinted,
             sharePrice,
             mintPrice,
             lpPos.entryPrice,
@@ -824,9 +800,14 @@ contract SwapCore is SwapEvents, ReentrancyGuard {
 
         // Storage pointers were going to mutate.
         Types.Market storage market = markets[marketId];
-        if (!market.exists) revert Errors.E300();
+        _requireMarket(marketId);
         if (market.terminated) revert Errors.E304();
         Types.Pool storage pool = market.pool;
+
+        // Poke + snapshot before the first oracle read (getBaseRateOracle below) so the
+        // buyer is quoted off post-poke ring state. Hoisted from the pre-entry position
+        // further down; nothing in between mutates the index, so the snapshot is the same.
+        uint256 oracleIndex = updateMarketRateIndex(marketId);
 
         // Cache things to avoid future sloads.
         address referenceRateOracle = market.referenceRateOracle;
@@ -947,6 +928,15 @@ contract SwapCore is SwapEvents, ReentrancyGuard {
         // Check pool has sufficient available collateral
         if (availableCollateral < totalLpCollateralRequired) revert Errors.E404();
 
+        VirtualShareLib.consumeBuyRateLimit(
+            buyRateLimit[marketId],
+            utilAcc[marketId],
+            marketId,
+            pool.totalCollateral,
+            UTIL_AVG_WINDOW,
+            totalLpCollateralRequired
+        );
+
         // Fetch all fee config in a single external call (gas optimization)
         uint256 protocolFee = 0;
         uint256 creatorFeeShare;
@@ -974,9 +964,6 @@ contract SwapCore is SwapEvents, ReentrancyGuard {
         if (totalBuyerRequired > maxTotalIn) revert Errors.E513();
 
         address swapToken = market.swapToken;
-
-        // Update rate indices
-        uint256 oracleIndex = rateIndex.update(referenceRateOracle);
 
         // Refuse swap entry when oracle index is at the floor to prevent entryFloatingIndex
         // from being stored at MIN_INDEX. Cumulative oracles are monotonically non-decreasing
@@ -1077,16 +1064,19 @@ contract SwapCore is SwapEvents, ReentrancyGuard {
         return lpPositions[marketId][lpAddress].shares;
     }
 
-    /// @notice Returns the realizable value of an LP's position in swap token decimals
-    /// @dev Prices at the burn mark (getPoolBurnPrice — fair floored at accrued-only),
-    ///      then applies the profit-vest cap when active — i.e. burn happens at
-    ///      `min(burnPrice, entryPrice)` while `block.timestamp < vestEndTimestamp`.
-    ///      This is what the LP would receive on an immediate full withdrawal,
-    ///      subject to the same caveats as `withdrawCollateral` (last-LP guards,
-    ///      available collateral, expired-unsettled gate). For the uncapped fair
-    ///      MtM value, compute `shares × getPoolSharePrice / WAD` off-chain.
+    /// @notice Returns the burn-priced value of an LP's whole position in swap token decimals
+    /// @dev Prices every share at the burn mark (getPoolBurnPrice — fair floored at
+    ///      accrued-only), then applies the profit-vest cap when active — i.e. burn happens
+    ///      at `min(burnPrice, entryPrice)` while `block.timestamp < vestEndTimestamp`.
+    ///      Includes any share the last-LP guard retains: when this LP holds every share of
+    ///      a pool with locked collateral, a full withdrawal burns all but one and pays one
+    ///      share's value less, the retained share redeemable once the pool is idle. Other
+    ///      `withdrawCollateral` gates (available collateral, expired-unsettled) also apply.
+    ///      Rounds down. For the exact payout of a given withdrawal, use
+    ///      `Views.previewWithdraw`. For the uncapped fair MtM value, compute
+    ///      `shares × getPoolSharePrice / WAD` off-chain.
     function getLpValue(bytes32 marketId, address lpAddress) external view returns (uint256) {
-        if (!markets[marketId].exists) revert Errors.E300();
+        _requireMarket(marketId);
         Types.LpPosition storage lpPos = lpPositions[marketId][lpAddress];
         // Price through getPoolBurnPrice, exactly as withdrawCollateral does, so valuation and
         // the realized withdrawal never diverge. An idle pool (lockedCollateral == 0) is valued
@@ -1114,10 +1104,14 @@ contract SwapCore is SwapEvents, ReentrancyGuard {
     }
 
     /**
-     * @notice Initiates early exit for one or more swap positions before their expiry
+     * @notice Initiates early exit for one or more swap positions before their expiry. A buyer who owes
+     *         pays the loss plus the market's early exit fee. A buyer who is owed receives the net less
+     *         the fee, or, on an earlyExitGainCapped market, exactly what they posted (collateral +
+     *         bounty): the pool retains the whole net, so an early exit can only realize losses.
      * @dev Marks each swap as isEarlyExit, then delegates to _settleSwaps for settlement.
-     *      The early exit fee from the market config is applied during settlement.
      *      Reverts if early exit is disabled for the market or if any swap is already expired/settled.
+     *      Reverts (E611 on an invalid reading) if the base-rate oracle cannot give a valid quote for
+     *      the swap's remaining tenor, or for its bucket's average tenor with and without the swap.
      * @param requests Array of (swapId, minExitAmount) pairs. minExitAmount of 0 skips slippage check.
      * @param onBehalfOf The swap owner (requires authorization)
      * @return results Per-swap settlement result (amount and net recipient)
@@ -1147,6 +1141,15 @@ contract SwapCore is SwapEvents, ReentrancyGuard {
             uint256 swapExpiry = swap.entryTimestamp + market.swapTerm;
             // At exact maturity, settle via makePayment, not early exit.
             if (swapExpiry <= block.timestamp) revert Errors.E502();
+            // After the maturity check so a matured swap reports E502 rather than tripping the gate on
+            // itself; past this point the head can only be a bystander. A matured bystander forces
+            // vestSettlementJump off its exact marginal mark onto the own-mark fallback, which can
+            // miss the bucket's netting step. Refusing is safe: settling the
+            // head is permissionless and needs less than this path does — normal expiry marks off the
+            // stored swap.baseRate, while early exit reverts on a stale base quote — so the caller can
+            // always clear it. _settleSwaps derives marketHasExpiredUnsettled from isEarlyExit on the
+            // strength of this gate; every isEarlyExit writer must carry it.
+            _revertIfExpiredUnsettled(marketId, market.swapTerm);
 
             swap.isEarlyExit = true;
         }
@@ -1188,7 +1191,7 @@ contract SwapCore is SwapEvents, ReentrancyGuard {
 
     /// @notice Completes a pending market ownership transfer. Must be called by the pending new owner.
     function acceptMarketOwnership(bytes32 marketId) external {
-        if (!markets[marketId].exists) revert Errors.E300();
+        _requireMarket(marketId);
         if (pendingMarketOwner[marketId] != msg.sender) revert Errors.E202();
         pendingMarketOwner[marketId] = address(0);
         markets[marketId].marketOwner = msg.sender;
@@ -1209,6 +1212,18 @@ contract SwapCore is SwapEvents, ReentrancyGuard {
         emit MarketLpWhitelistUpdated(marketId, lp, status);
     }
 
+    /// @notice Caps the LP collateral buys can lock per SwapFormulas.BUY_RATE_WINDOW, as a WAD fraction
+    ///         of the pool (0 = disabled). Markets start at createMarket's buyRateLimitWad. Tightening is
+    ///         immediate; loosening waits SwapFormulas.BUY_RATE_LOOSEN_DELAY. See VirtualShareLib.setBuyRateLimit.
+    function setBuyRateLimit(bytes32 marketId, uint64 maxWad) external marketOwner(marketId) {
+        _setBuyRateLimit(marketId, maxWad);
+    }
+
+    /// @dev Single delegatecall site for the owner setter and the two creation-time seeds.
+    function _setBuyRateLimit(bytes32 marketId, uint64 maxWad) private {
+        VirtualShareLib.setBuyRateLimit(buyRateLimit[marketId], marketId, maxWad);
+    }
+
     /// @notice Permanently terminates a market, preventing new swaps (irreversible, settlements still allowed)
     function terminateMarket(bytes32 marketId) external marketOwner(marketId) {
         if (markets[marketId].terminated) revert Errors.E304();
@@ -1227,8 +1242,8 @@ contract SwapCore is SwapEvents, ReentrancyGuard {
 
         Types.Market storage market = markets[marketId];
 
-        // Update rate index before liquidation
-        uint256 oracleIndex = rateIndex.update(market.referenceRateOracle);
+        // Update rate index (and poke pokeable oracles) before liquidation
+        uint256 oracleIndex = updateMarketRateIndex(marketId);
         uint256 buyerCollateral = swap.collateralBalance;
         uint256 poolCollateral = swap.poolCollateralBacking;
 
@@ -1260,7 +1275,8 @@ contract SwapCore is SwapEvents, ReentrancyGuard {
                 oracleIndex,
                 escrowedCollateral,
                 rateIndex.getConvention(market.referenceRateOracle),
-                vestingReserve[marketId]
+                vestingReserve[marketId],
+                _hasExpiredUnsettled(marketId, market.swapTerm)
             );
 
         // Advance expiry queue pointer past settled entries
@@ -1317,8 +1333,9 @@ contract SwapCore is SwapEvents, ReentrancyGuard {
     }
 
     /// @notice Updates the oracle rate index for a market's reference rate oracle
-    /// @dev Also pokes any of the market's oracles that advertised `IPokeable` at
-    ///      market creation, keeping their internal state (e.g. TWAR buffers) fresh.
+    /// @dev Also pokes any of the market's oracles that advertise `IPokeable` (probed
+    ///      live, once per spacing window), keeping their internal state (e.g. TWAR
+    ///      buffers) fresh.
     ///      Pokes are best-effort and de-duplicated per oracle per block.
     ///
     ///      Deliberately NOT `nonReentrant`. `_settleSwaps` (called from `makePayment`,
@@ -1336,11 +1353,21 @@ contract SwapCore is SwapEvents, ReentrancyGuard {
     ///      is refreshed independently. Re-entry into `updateMarketRateIndex`
     ///      is short-circuited by the same-timestamp `lastPokes` check.
     /// @param marketId The market whose oracle index to update
-    function updateMarketRateIndex(bytes32 marketId) external {
+    function updateMarketRateIndex(bytes32 marketId) public returns (uint256) {
         Types.Market storage market = markets[marketId];
-        if (!market.exists) revert Errors.E300();
+        _requireMarket(marketId);
         // Poke before reading: if the reference oracle is itself pokeable, this
         // ensures rateIndex.update snapshots its freshest post-poke value.
+        //
+        // The entry paths (buySwap, supplyCollateral, non-idle withdrawCollateral,
+        // liquidateSwap, early exit) call this internally instead of the bare
+        // `rateIndex.update` so organic activity keeps pokeable TWAR rings (e.g.
+        // IndexBaseRateV1) fresh without a keeper. `Admin.pokeMinSpacingSec` gates
+        // the cost to one real poke per oracle per window; between windows the poke
+        // is one SLOAD per slot. A poke that re-enters a `nonReentrant`
+        // entry path trips that caller's already-engaged guard and is swallowed
+        // like any other poke failure (`OraclePokeLib.poke` is bounded-gas with
+        // swallowed reverts); the un-guarded self-call case is covered above.
         Utils.pokeMarketOracles(
             rateIndex,
             market.referenceRateOracle,
@@ -1348,7 +1375,7 @@ contract SwapCore is SwapEvents, ReentrancyGuard {
             market.riskPremiumOracle,
             admin.pokeMinSpacingSec()
         );
-        rateIndex.update(market.referenceRateOracle);
+        return rateIndex.update(market.referenceRateOracle);
     }
 
     /// @notice Returns stored index data for a given oracle address
@@ -1378,7 +1405,7 @@ contract SwapCore is SwapEvents, ReentrancyGuard {
      */
     function getPoolSharePrice(bytes32 marketId) public view returns (uint256) {
         Types.Market storage market = markets[marketId];
-        if (!market.exists) revert Errors.E300();
+        _requireMarket(marketId);
         // Idle pools price oracle-free at totalCollateral/totalShares (answerable during an oracle
         // outage); active pools use the oracle mark. The still-withheld early-exit vesting is
         // subtracted inside, so the share price stays continuous across an early exit.
@@ -1431,7 +1458,7 @@ contract SwapCore is SwapEvents, ReentrancyGuard {
      */
     function getPoolBurnPrice(bytes32 marketId) public view returns (uint256) {
         Types.Market storage market = markets[marketId];
-        if (!market.exists) revert Errors.E300();
+        _requireMarket(marketId);
         return VirtualShareLib.poolBurnPrice(market, buckets[marketId], rateIndex, vestingReserve[marketId]);
     }
 
@@ -1449,7 +1476,7 @@ contract SwapCore is SwapEvents, ReentrancyGuard {
      */
     function getPoolMintAndBurnPrice(bytes32 marketId) external view returns (uint256 mintPrice, uint256 burnPrice) {
         Types.Market storage market = markets[marketId];
-        if (!market.exists) revert Errors.E300();
+        _requireMarket(marketId);
         (burnPrice, mintPrice) =
             VirtualShareLib.poolMintAndAnchorPrices(market, buckets[marketId], rateIndex, vestingReserve[marketId]);
     }
@@ -1460,16 +1487,17 @@ contract SwapCore is SwapEvents, ReentrancyGuard {
     ///         pro-rata claim on it. Integrators valuing a held LP position add
     ///         `shares * vestingOutstanding / totalShares` back to the deducted mark.
     function vestingOutstanding(bytes32 marketId) external view returns (uint256) {
-        if (!markets[marketId].exists) revert Errors.E300();
+        _requireMarket(marketId);
         return VirtualShareLib.vestingOutstanding(vestingReserve[marketId]);
     }
 
     /// @notice True iff any occupied bucket has a buyer-side cap binding (a liquidatable buyer whose
     ///         liquidation would seize collateral into the pool). Non-maskable pending-recovery
-    ///         signal used by KairosMarketAdapter to gate permissionless forceDeallocate.
+    ///         signal; the permissionless adapter exit reads it off the withdrawal's own fold
+    ///         (VirtualShareLib.withdraw), this view serves Views and tests.
     function anyBucketCapBinds(bytes32 marketId) external view returns (bool) {
         Types.Market storage market = markets[marketId];
-        if (!market.exists) revert Errors.E300();
+        _requireMarket(marketId);
         return VirtualShareLib.anyBucketCapBinds(market, buckets[marketId], rateIndex);
     }
 
@@ -1529,10 +1557,11 @@ contract SwapCore is SwapEvents, ReentrancyGuard {
     }
 
     /// @notice Updates the oracle index and returns the fresh net amount for a swap
-    /// @dev Useful for frontends to staticCall for a guaranteed-fresh P&L read
+    /// @dev Useful for frontends to staticCall for a guaranteed-fresh P&L read. Routes through
+    ///      `updateMarketRateIndex` like every other recording path, so a checkpointing reference
+    ///      source is poked before its value becomes the shared index floor.
     function getFreshSwapNetAmount(bytes32 swapId) external returns (uint256 netAmount, uint8 netRecipient) {
-        bytes32 marketId = swapPositions[swapId].marketId;
-        rateIndex.update(markets[marketId].referenceRateOracle);
+        updateMarketRateIndex(swapPositions[swapId].marketId);
         return getSwapNetAmount(swapId);
     }
 
@@ -1574,7 +1603,7 @@ contract SwapCore is SwapEvents, ReentrancyGuard {
         if (swapPositions[swapId].settled) {
             return escrowedCollateral[swapId];
         }
-        return VirtualShareLib.getBuyerSettlementValue(swapId, swapPositions, markets, rateIndex);
+        return VirtualShareLib.getBuyerSettlementValue(swapId, swapPositions, markets, rateIndex, earlyExitGainCapped);
     }
 
     /**
@@ -1649,16 +1678,15 @@ contract SwapCore is SwapEvents, ReentrancyGuard {
             // For normal expiry settlement uses stored swap.baseRate, so no oracle call is needed.
             // Only fetch a fresh baseRate when isEarlyExit — reverts if the oracle is stale.
             int256 baseRate;
-            if (swap.isEarlyExit) {
-                uint256 remainingTenor = market.swapTerm - (block.timestamp - swap.entryTimestamp);
-                baseRate = Utils.getBaseRateOracle(market.baseSwapRateOracle, remainingTenor);
-            }
-
             uint256 oracleIndex;
             uint256 expiryIndex;
             if (swap.isEarlyExit) {
-                // Early exit prices current state — must have a fresh oracle read.
-                oracleIndex = rateIndex.update(market.referenceRateOracle);
+                // Early exit prices current state — poke + take a fresh snapshot before
+                // the base-rate read below (non-early-exit settlement pokes via the
+                // updateMarketRateIndex self-call in the else branch).
+                oracleIndex = updateMarketRateIndex(marketId);
+                uint256 remainingTenor = market.swapTerm - (block.timestamp - swap.entryTimestamp);
+                baseRate = Utils.getBaseRateOracle(market.baseSwapRateOracle, remainingTenor);
             } else {
                 uint256 actualExpiry = swap.entryTimestamp + market.swapTerm;
                 // Inside the settlement grace window, try for a REAL post-maturity
@@ -1673,9 +1701,10 @@ contract SwapCore is SwapEvents, ReentrancyGuard {
                 // less than MIN_FALLBACK_ADJUDICATION_GAS and making
                 // resolveExpiryIndex revert E451 at any transaction gas limit —
                 // the dead-oracle fallback it guards would be unreachable. Instead,
-                // resolveExpiryIndex's fixed-budget adjudication retry is the first
-                // (gas-capped) oracle attempt once the grace has elapsed.
-                if (block.timestamp < actualExpiry + admin.settlementGracePeriodSec()) {
+                // resolveExpiryIndex makes the fixed-budget (gas-capped) update once
+                // the grace has elapsed.
+                bool inGrace = block.timestamp < actualExpiry + admin.settlementGracePeriodSec();
+                if (inGrace) {
                     try this.updateMarketRateIndex(marketId) {} catch {}
                 }
                 // If no snapshot at or after maturity exists, refuse (E450) until the
@@ -1684,7 +1713,7 @@ contract SwapCore is SwapEvents, ReentrancyGuard {
                 // settlement (and with it all LP supply/withdraw) forever. Engaging the
                 // fallback also terminates the market pair (this market and its
                 // correspondingMarketId twin) for new swaps.
-                expiryIndex = Utils.resolveExpiryIndex(rateIndex, markets, marketId, actualExpiry, swapId, admin);
+                expiryIndex = Utils.resolveExpiryIndex(rateIndex, markets, marketId, actualExpiry, swapId, inGrace);
                 // oracleIndex stays 0; Utils.settleSwap doesn't read it on this branch.
             }
 
@@ -1719,7 +1748,14 @@ contract SwapCore is SwapEvents, ReentrancyGuard {
                     swapId,
                     escrowedCollateral,
                     rateIndex.getConvention(market.referenceRateOracle),
-                    vestingReserve[marketId]
+                    vestingReserve[marketId],
+                    earlyExitGainCapped,
+                    // marketHasExpiredUnsettled without the queue scan. A normal-expiry settlement is
+                    // itself a matured-unsettled swap at this instant, so the predicate is true; an
+                    // early exit passed exitSwapEarly's E415 gate, and nothing inside the tx can
+                    // mature a swap (new buys are unmatured, the pointer only passes settled entries),
+                    // so it is false. Utils.settleSwap reads it only on the early-exit path.
+                    !swap.isEarlyExit
                 );
 
             // Advance expiry queue pointer past settled entries
@@ -1768,19 +1804,34 @@ contract SwapCore is SwapEvents, ReentrancyGuard {
         return msg.sender == onBehalfOf || isAuthorized[onBehalfOf][msg.sender];
     }
 
-    /// @notice Reverts if the market has an expired but unsettled swap at the queue head
-    /// @dev Reads the pointer, skips any settled/deleted entries (bounded scan),
-    ///      then checks if the first unsettled swap has expired.
-    ///      Also reverts conservatively if the scan bound (MAX_POINTER_ADVANCE) is hit
-    ///      before finding an unsettled entry — safety cannot be verified.
-    ///      Call advanceExpiryPointer() to clean up the queue and resolve.
-    /// @dev The bounded queue scan lives in VirtualShareLib.hasExpiredUnsettledAtHead for EIP-170
-    ///      headroom; the E415 revert stays here so it remains in SwapCore's ABI (name-based off-chain
-    ///      matchers). Call advanceExpiryPointer() to clean up the queue and resolve.
+    /// @notice Reverts E415 if the market has an expired but unsettled swap at the queue head.
+    /// @dev Skips settled/deleted entries from the pointer (bounded scan) and tests the first live
+    ///      one; also reverts, conservatively, if MAX_POINTER_ADVANCE is hit before finding it —
+    ///      call advanceExpiryPointer() to catch the pointer up. The scan lives in
+    ///      VirtualShareLib.hasExpiredUnsettledAtHead for EIP-170 headroom; the revert stays here so
+    ///      E415 remains in SwapCore's ABI (name-based off-chain matchers).
     function _revertIfExpiredUnsettled(bytes32 marketId, uint256 swapTerm) internal view {
-        if (VirtualShareLib.hasExpiredUnsettledAtHead(expiryQueue[marketId], expiryQueuePointer[marketId], swapPositions, swapTerm)) {
+        if (_hasExpiredUnsettled(marketId, swapTerm)) {
             revert Errors.E415();
         }
+    }
+
+    /// @notice Reverts E300 unless the market exists. Shared body for the entry-point guards —
+    ///         SwapCore's EIP-170 budget cannot afford an inlined copy per site. Takes the id, not
+    ///         the storage pointer, so the mapping-slot hash is emitted once here; callers already
+    ///         holding a pointer recompute it (gas, not bytecode).
+    function _requireMarket(bytes32 marketId) internal view {
+        if (!markets[marketId].exists) revert Errors.E300();
+    }
+
+    /// @notice The raw predicate behind E415 and the vesting gate's queue conjunct on the liquidation
+    ///         path (PoolInternalsLib.vestSettlementJump). _settleSwaps does not evaluate it — there
+    ///         it follows from isEarlyExit alone (see the Utils.settleSwap call). Shared body: two
+    ///         inlined delegatecall sites do not fit SwapCore's EIP-170 budget.
+    function _hasExpiredUnsettled(bytes32 marketId, uint256 swapTerm) internal view returns (bool) {
+        return VirtualShareLib.hasExpiredUnsettledAtHead(
+            expiryQueue[marketId], expiryQueuePointer[marketId], swapPositions, swapTerm
+        );
     }
 
     /**
@@ -1808,18 +1859,15 @@ contract SwapCore is SwapEvents, ReentrancyGuard {
 
         if (markets[marketId].exists) revert Errors.E301();
 
-        // Cache pokeability and poke BEFORE publishing the market and BEFORE
-        // rateIndex.initialize:
-        //   - Pokeable base/risk oracles get their internal state refreshed
-        //     (e.g. TWAR ring buffers). The reference rate oracle is covered too,
-        //     but supported reference rate oracles are poke-invariant (see
-        //     PRECONDITION below) so that poke is a no-op for them.
+        // Poke BEFORE publishing the market and BEFORE rateIndex.initialize:
+        //   - Pokeable oracles get their internal history refreshed (e.g. TWAR ring
+        //     buffers); no read changes (see PRECONDITION below).
         //   - The external call to oracle.poke() runs while `market.exists` is
         //     still false and `lastUpdates[refOracle]` is still 0, so a
         //     reentrant `updateMarketRateIndex(marketId)` would revert E300
         //     (market not yet visible) — never observing the half-created
         //     market.
-        Utils.initMarketPokeable(
+        Utils.pokeMarketOracles(
             rateIndex,
             params.referenceRateOracle,
             params.baseSwapRateOracle,
@@ -1827,19 +1875,14 @@ contract SwapCore is SwapEvents, ReentrancyGuard {
             admin.pokeMinSpacingSec()
         );
 
-        // PRECONDITION (caller-enforced; not checked on-chain): the reference
-        // rate oracle must be poke-invariant — its read must not change across
-        // OraclePokeLib.poke(). Settlement pokes a market's oracles inline before
-        // reading the reference index, but the NAV view (getVirtualSharePrice),
-        // supplyCollateral and withdrawCollateral read it without poking. A
-        // protocol-pokeable, storage-cached ("stale-until-poked") reference rate
-        // oracle would let those paths price off the stale pre-poke value while settlement
-        // crystallizes the fresh post-poke value, breaking NAV/settlement consistency.
-        // Safe: live-read oracles (Aave cumulative index) and externally-refreshed
-        // pull oracles (Pyth via PythAdapter — keeper-refreshed, not IPokeable). The
-        // base and risk slots may be pokeable; only the reference read is constrained.
+        // PRECONDITION (caller-enforced; not checked on-chain): every oracle on the
+        // market must satisfy IPokeable's read-invariance contract (interfaces/External.sol).
+        // The NAV views (getVirtualSharePrice, getLpValue, the vault adapters'
+        // realAssets()) cannot poke while updateMarketRateIndex is permissionless, so a
+        // stale-until-poked feed would let anyone mark against the un-poked quote and
+        // settle against the post-poke one.
 
-        Utils.initializeMarket(marketId, allMarketIds, markets[marketId], params);
+        Utils.initializeMarket(marketId, allMarketIds, markets[marketId], params, earlyExitGainCapped);
 
         // Utilization-fee seasoning starts at market creation: every deposit, including the
         // market's first, ages through the full EMA window.

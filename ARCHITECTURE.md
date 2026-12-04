@@ -146,12 +146,14 @@ refund-on-undeliverable (Utils.sol:1298-1310).
 Gated by E414 (underwater pool), E415 (expired-unsettled swaps), E728 (index at
 floor), E201 (whitelist, when enabled).
 
-**withdrawCollateral** (SwapCore.sol:325-485) — pays `receiver` (operator routing
-via `setAuthorization`, E206). **Vest cap**: while vesting and share price >
-entry, burns at `entryPrice` — i.e. `min(current, entry)` — the anti-NAV-sandwich
-rule (SwapCore.sol:387-390). Last-LP guards: 1-share retention with active swaps
+**withdrawCollateral** (SwapCore.sol; the burn body is `VirtualShareLib.withdraw`) — pays
+`receiver` (operator routing via `setAuthorization`, E206). **Vest cap**: while vesting and
+share price > entry, burns at `entryPrice` — i.e. `min(current, entry)` — the
+anti-NAV-sandwich rule. Last-LP guards: 1-share retention with active swaps
 (E416), capped idle full-exit refused (E417), clean last exit sweeps dust. Can
-never dip into `lockedCollateral` (E405).
+never dip into `lockedCollateral` (E405). `withdrawCollateralWithValuation` is the vault
+adapter's entry to the same burn: one book valuation prices it, runs the permissionless
+forced-exit guards (E420–E422) and returns the position's post-withdraw value.
 
 **buySwap** (SwapCore.sol:724-942) — ONE pull from the buyer
 (`totalBuyerRequired`, SwapCore.sol:853/907), then routed:
@@ -187,7 +189,15 @@ pricing: accrued leg at the LIVE index + projected remainder closed out at a
 FRESH base rate for the remaining tenor (stale oracle reverts). The early-exit
 fee (`net × earlyExitFee`) is charged **against the buyer in either direction**
 and nets into the LP pool — it can even flip who pays (Utils.sol:626-640). E552
-guards the buyer's total entitlement (payout + escrow).
+guards the buyer's total entitlement (payout + escrow). Carries the same E415
+gate as LP supply/withdraw: while a matured-unsettled swap sits at the market's
+expiry-queue head the exit refuses, because the forced-exit vesting hook
+(`PoolInternalsLib.vestSettlementJump`) can only trust its exact marginal mark
+on a bucket with no matured bystander. Settling the head is permissionless and
+needs less than early exit does (no base-rate quote), so the caller can always
+clear it first. Any NAV the exit crystallizes beyond the pool's conservative
+mark is vested back over `min(canceled term, MAX_VEST_DRIP = 30d)`, not credited
+to share price at once.
 
 **liquidateSwap** (SwapCore.sol:1092-1178 → Utils:1048-1165) — permissionless,
 pre-expiry only, triggered on **accrued** payments only (no projection):
@@ -205,7 +215,7 @@ reverts if the recipient still can't receive — retry later.
 
 ### 3.2 The escrow rule (critical invariant)
 
-Every buyer-bound payout goes through `Utils._transferOrEscrow` (Utils.sol:819-842):
+Every buyer-bound payout goes through `Utils._transferOrEscrow`:
 a raw call decoding optional returns (USDT-safe), where failure — revert OR
 `false` — does **not** revert settlement; the payout is credited to
 `escrowedCollateral`. Why it matters: settlement unlocks LP backing and clears
@@ -213,11 +223,20 @@ the E415 gate. If a blacklisted receiver could revert settlement, one poisoned
 position would freeze LP entry/exit for the whole market forever.
 **Flag any new `safeTransfer(buyer, …)` path in review** (rule 9 in contracts/CLAUDE.md).
 
+**Bound on the rule**: the fallback survives a recipient that *cannot* receive,
+not one that can *run code* — see SCOPE_ASSUMPTIONS.md §ERC20 Swap Tokens, which
+puts callback-capable (ERC777-class) `swapToken`s outside the supported set
+rather than defending against them.
+
 ### 3.3 Token assumptions & places funds can sit
 
 - **Fee-on-transfer / rebasing tokens are unsupported** for `swapToken`
-  (SwapCore.sol:153-155): accounting trusts nominal amounts everywhere except the
+  (`createMarket` natspec): accounting trusts nominal amounts everywhere except the
   creation-fee pull (E152). A deflationary token silently breaks solvency.
+- **Transfer-callback (ERC777-class) tokens are unsupported** for `swapToken`:
+  `transfer()` must not hand control to the recipient, or the escrow fallback is
+  defeatable (§3.2). Market creation is permissionless, so this is a per-market
+  property an LP must check before supplying.
 - Funds can legitimately sit in: `escrowedCollateral` (until claimable); a wiped
   pool's dead shares (fresh deposits diluted — SwapCore.sol:527-538; the LP
   adapter refuses these pools); E415/E450/E417 temporary freezes.
@@ -264,9 +283,15 @@ Ranked areas to steer bounty hunters toward, with the tests that pin current beh
    realizable quote; permissionless `makePayment` must not move NAV
    (`H01*Invariant.t.sol` files).
 
-Structurally unreachable (don't chase): BUY_FIXED buyer-side liquidation under
-the Cumulative convention — full-term prefund + monotone index clamp
-(`Liquidation.t.sol` pins this; the Hardhat suite silently skipped it).
+BUY_FIXED buyer-side liquidation under the Cumulative convention depends on
+leverage. The buyer prefunds `1/L` of the full-term fixed leg, and the monotone
+index clamp keeps the floating leg `>= 0`. At `L <= 1` the prefund covers the
+whole term, so it is unreachable (`Liquidation.t.sol` pins this at the fixture's
+L = 0.95; the Hardhat suite silently skipped it). At `L > 1` — every live
+mainnet market (1.75-8) — it IS reachable: once the fixed leg accrued net of
+the floating leg exceeds the prefund, roughly after `T/L` of the term if the
+floating rate collapses to 0 (`test-foundry/fixedrate/FixedRateLoanBandFloor.t.sol`
+pins this at L = 2).
 
 ## 5. Practical notes for agents
 

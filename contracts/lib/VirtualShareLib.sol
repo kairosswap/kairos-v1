@@ -2,7 +2,6 @@
 pragma solidity 0.8.34;
 
 import { Types } from "../interfaces/Types.sol";
-import { ITenorRateOracle, IRateOracle, ICumulativeRateOracle } from "../interfaces/External.sol";
 import { SwapFormulas } from "./SwapFormulas.sol";
 import { Errors } from "./Errors.sol";
 import { Math } from "@openzeppelin/contracts/utils/math/Math.sol";
@@ -570,6 +569,14 @@ library VirtualShareLib {
     ///        the upper bound means a depositor can never underpay against that hidden claim. The
     ///        bound collapses to the exact netted value when no member cap can bind on the accrued
     ///        mark (per-mark gate — the fair mark's gate does not hold it hostage).
+    ///      - No liquidation-reward deduction: the burn side's reward slice fires on a box-min
+    ///        trigger that any member could reach, so carried into the mint it would let deposits
+    ///        into multi-member buckets mint below true value. A deposit made while a pool-side
+    ///        liquidation is executable but not yet executed therefore pays for the reward that
+    ///        liquidation removes, losing about D·R/(V+D) to the incumbents when it lands (deposit
+    ///        D, reward R, pool value V). The shares still match the quote, so minSharesOut does
+    ///        not catch it; a wide mint/burn spread (getPoolMintAndBurnPrice) signals it, and
+    ///        liquidating first (permissionless, the caller earns R) avoids it.
     ///      - No vesting deduction: a deposit while an early-exit reserve is still draining pays
     ///        full freight for the pending drip, so it cannot skim it from the incumbents it is
     ///        owed to (post-exit JIT dilution) — deduction and add-back cancel exactly.
@@ -580,18 +587,76 @@ library VirtualShareLib {
         RateIndexLib.RateIndex storage rateIndex,
         Types.VestingReserve storage vesting
     ) public view returns (uint256 anchorPrice, uint256 mintPrice) {
+        BurnQuote memory q = _burnQuote(market, buckets, rateIndex, vesting);
+        return (q.burnPrice, q.mintPrice);
+    }
+
+    /// @notice Everything supplyCollateral needs to mint `collateralAmount` for an LP holding
+    ///         `lpShares`, off one fold: the anchor/mint pair (poolMintAndAnchorPrices), the shares
+    ///         minted at `mintPrice`, and `positionValue` — the LP's shares after the mint at the same
+    ///         fold's reported-mark bound on the post-mint totals (see _positionValue), for a caller that books the
+    ///         position (KairosMarketAdapter reports it to its vault as the allocation its caps are
+    ///         checked against) without a second scan of the book. Never below the exact mark
+    ///         getVirtualSharePrice(Conservative) reports for the same shares. An empty pool mints 1:1.
+    function quoteDeposit(
+        Types.Market storage market,
+        mapping(uint256 => Types.Bucket) storage buckets,
+        RateIndexLib.RateIndex storage rateIndex,
+        Types.VestingReserve storage vesting,
+        uint256 collateralAmount,
+        uint256 lpShares
+    ) public view returns (uint256 anchorPrice, uint256 mintPrice, uint256 sharesToMint, uint256 positionValue) {
+        BurnQuote memory q = _burnQuote(market, buckets, rateIndex, vesting);
+        anchorPrice = q.burnPrice;
+        mintPrice = q.mintPrice;
+        sharesToMint = Math.mulDiv(collateralAmount, WAD, mintPrice);
+        Types.Pool storage pool = market.pool;
+        positionValue = _positionValue(
+            pool.totalCollateral + collateralAmount,
+            pool.totalShares + sharesToMint,
+            lpShares + sharesToMint,
+            q.pnlLower,
+            q.spread + q.dustWidth,
+            vesting
+        );
+    }
+
+    /// @dev Everything one fused fold says about the pool, in share-price terms. The single body
+    ///      behind the mint/anchor pair, the burn price and the LP withdrawal, so no two of them
+    ///      can price the same book differently.
+    struct BurnQuote {
+        uint256 burnPrice; // vesting-deducted min(fair, accrued) lower — what a burn transacts at
+        uint256 mintPrice; // accrued-only upper, undeducted — what a mint transacts at
+        int256 pnlLower; // the burn's PnL basis (0 on an idle pool)
+        int256 accruedLower; // accrued leg's lower PnL sum; with fairUpper, the liquidation-gap signal
+        int256 fairUpper; // fair leg's upper PnL sum (lower + spread)
+        bool capBinds; // a buyer-side cap binds somewhere in the book
+        uint256 spread; // PnL units, pool-wide: how far above the burn basis the exact reported mark can sit, dust aside
+        uint256 dustWidth; // PnL units, pool-wide: the dust buckets' bracket — left out of spread (E422), not of a reported position
+    }
+
+    function _burnQuote(
+        Types.Market storage market,
+        mapping(uint256 => Types.Bucket) storage buckets,
+        RateIndexLib.RateIndex storage rateIndex,
+        Types.VestingReserve storage vesting
+    ) private view returns (BurnQuote memory q) {
         Types.Pool storage pool = market.pool;
         uint256 totalShares = pool.totalShares;
-        if (totalShares == 0) return (WAD, WAD);
+        if (totalShares == 0) {
+            q.burnPrice = WAD;
+            q.mintPrice = WAD;
+            return q;
+        }
 
-        // Idle pool: both prices come from book value (oracle-free); anchor == the idle burn price
-        // (vesting-deducted), mint == book value undeducted. Mirrors poolBurnPrice's idle branch.
+        // Idle pool: both prices come from book value (oracle-free); burn == the idle price
+        // vesting-deducted, mint == book value undeducted.
         if (pool.lockedCollateral == 0) {
             uint256 idlePrice = Math.mulDiv(pool.totalCollateral, WAD, totalShares);
             if (idlePrice < Utils.MIN_SHARE_PRICE) idlePrice = Utils.MIN_SHARE_PRICE;
-            anchorPrice = deductVesting(idlePrice, vesting, totalShares);
-            mintPrice = idlePrice;
-            return (anchorPrice, mintPrice);
+            q.burnPrice = deductVesting(idlePrice, vesting, totalShares);
+            q.mintPrice = idlePrice;
+            return q;
         }
 
         // Active pool: one fused pass yields mint upper + both burn lower legs, sharing a single
@@ -600,18 +665,38 @@ library VirtualShareLib {
         uint256 freshIndex = Utils.getFreshIndex(oracle, rateIndex);
         Types.RateConvention convention = RateIndexLib.getConvention(rateIndex, oracle);
 
-        (int256 mintUpper, int256 accruedLower, int256 fairLower, ) = BucketBoundsLib.poolBounds(
-            buckets, market, rateIndex, freshIndex, convention, pool.totalCollateral
-        );
-        int256 pnlLower = fairLower < accruedLower ? fairLower : accruedLower;
+        (
+            int256 mintUpper,
+            int256 accruedLower,
+            int256 fairLower,
+            bool capBinds,
+            uint256 accSpread,
+            uint256 fairSpread,
+            uint256 dustWidth
+        ) = BucketBoundsLib.poolBounds(buckets, market, rateIndex, freshIndex, convention, pool.totalCollateral);
+        q.accruedLower = accruedLower;
+        q.fairUpper = fairLower + int256(fairSpread);
+        q.capBinds = capBinds;
+        q.dustWidth = dustWidth;
+        q.pnlLower = fairLower < accruedLower ? fairLower : accruedLower;
 
-        // anchor == poolBurnPrice(active): min(fair, accrued) lower legs, vesting-deducted.
-        anchorPrice = deductVesting(
-            BucketBoundsLib._computeSharePrice(pool.totalCollateral, totalShares, pnlLower, 0),
+        // burn == poolBurnPrice(active): min(fair, accrued) lower legs, vesting-deducted.
+        q.burnPrice = deductVesting(
+            BucketBoundsLib._computeSharePrice(pool.totalCollateral, totalShares, q.pnlLower, 0),
             vesting,
             totalShares
         );
-        mintPrice = BucketBoundsLib._computeSharePrice(pool.totalCollateral, totalShares, mintUpper, 0);
+        q.mintPrice = BucketBoundsLib._computeSharePrice(pool.totalCollateral, totalShares, mintUpper, 0);
+
+        // The exact reported mark (getVirtualSharePrice(Conservative): the min of the un-margined
+        // netted legs) sits at most `spread` above the burn's PnL basis — the spread of the leg the
+        // burn prices on, since the other leg's exact mark is at least its own lower. On a tie the
+        // min of the exact legs clears the burn by at most the smaller spread. Dust buckets are the
+        // one exception: their bracket is left out of the spreads (BucketBoundsLib.DUST_BUCKET_DIVISOR)
+        // and carried on dustWidth instead.
+        q.spread = accruedLower < fairLower
+            ? accSpread
+            : (fairLower < accruedLower ? fairSpread : Math.min(accSpread, fairSpread));
     }
 
     /// @notice The share price an immediate burn uses: the fair vesting-adjusted mark capped at the
@@ -628,7 +713,13 @@ library VirtualShareLib {
     ///      neither cap-after-netting overstatement nor the liquidation-incentive slice survives:
     ///      - the accrued leg's bound is liquidation-threshold-aware — when a member could be past
     ///        the pool-side trigger (backing − reward), the bound extends to the FULL backing the
-    ///        transfer would remove, so a pre-liquidation burn cannot dodge the reward slice;
+    ///        transfer would remove, so a pre-liquidation burn cannot dodge the reward slice. The
+    ///        trigger is tested on bucket aggregates, whose caps and rewards floor separately from
+    ///        each member's (Utils.isSwapLiquidatable), so it can sit a few token atoms of the
+    ///        member's obligation past that member's own trigger. A burn while the obligation is in
+    ///        that gap omits the whole slice and shifts the exiter's share of the reward onto the
+    ///        remaining LPs. The gap is a few atoms of obligation, so it is rarely open and closes
+    ///        once the obligation moves on or the member is liquidated; accepted;
     ///      - the fair leg's bound covers a member gain netted past its own buyer-collateral cap,
     ///        so an exiter cannot escape the projected-loss penalty through netted overstatement.
     ///      Each leg collapses to its exact netted mark when no member cap can bind on that mark
@@ -649,8 +740,9 @@ library VirtualShareLib {
 
     /// @notice True iff any occupied bucket has a buyer-side cap binding — a member whose realized LP
     ///         gain exceeds its posted buyer collateral, i.e. a buyer that is liquidatable and whose
-    ///         liquidation would seize collateral into the pool. Gates permissionless forceDeallocate
-    ///         (see KairosMarketAdapter): unlike the netted accrued-vs-fair mark, the per-bucket
+    ///         liquidation would seize collateral into the pool. The permissionless-exit gate in
+    ///         `withdraw` reads this flag off its own fold; the view serves Views and tests. Unlike
+    ///         the netted accrued-vs-fair mark, the per-bucket
     ///         coupled-overshoot check cannot be masked by a second swap's opposite projected leg —
     ///         the coupled fold over-approximates every member's own (gain − cap)⁺, so a
     ///         liquidatable member keeps the overshoot positive regardless of co-members
@@ -665,9 +757,259 @@ library VirtualShareLib {
         address oracle = market.referenceRateOracle;
         uint256 freshIndex = Utils.getFreshIndex(oracle, rateIndex);
         Types.RateConvention convention = RateIndexLib.getConvention(rateIndex, oracle);
-        (, , , bool capBinds) =
+        (, , , bool capBinds, , , ) =
             BucketBoundsLib.poolBounds(buckets, market, rateIndex, freshIndex, convention, market.pool.totalCollateral);
         return capBinds;
+    }
+
+    // ─────────────────────────────────────────────────────────────────────────
+    //  LP withdrawal
+    // ─────────────────────────────────────────────────────────────────────────
+
+    /// @notice Reciprocal of the FLOOR on the co-LP leak a PERMISSIONLESS adapter exit may forfeit,
+    ///         as a fraction of the amount withdrawn (1 ppm); the caller raises it through
+    ///         `leakToleranceWad`. `leak/amount` is dimensionless: the floor bounds the share-rounding
+    ///         excess at ~1 raw-share value per call on a pool seasoned to ~1 unit per raw share, and
+    ///         binds at 1 ppm against the economic slack the burn transacts at (a burn below the
+    ///         reported mark, the withheld settlement reserve, floor pricing; the dust-bucket bracket
+    ///         is left out, see BucketBoundsLib.DUST_BUCKET_DIVISOR). Pinned by
+    ///         MarketAdapterForceDeallocateLeakBoundary.
+    uint256 internal constant MAX_WITHDRAW_ROUNDING_LEAK_DENOM = 1_000_000;
+
+    /// @notice Dust band above `entryPrice`, as a fraction of it (1e8 => 0.01 ppm), inside which the
+    ///         profit-vest cap does not close the permissionless exit. A maintenance withdrawal's
+    ///         rounding nudges the price a few wei above the anchor; a strict `price > entryPrice`
+    ///         would slam the escape hatch shut over that dust, while the burn itself stays capped
+    ///         at `entryPrice` so an in-band exit forfeits at most the band. An oracle-driven vested
+    ///         gain sits orders of magnitude above it and still blocks.
+    uint256 internal constant VEST_DUST_TOLERANCE_DENOM = 1e8;
+
+    /// @notice Dust tolerance (WAD share price) for the accrued-over-fair liquidation-gap signal:
+    ///         filters wei-level rounding between the two legs without missing any economically
+    ///         meaningful buyer-side recovery.
+    uint256 internal constant LIQ_GAP_TOLERANCE = 1e9;
+
+    struct WithdrawResult {
+        uint256 amount; // tokens paid out
+        uint256 sharesRedeemed;
+        uint256 sharePrice; // the price the burn transacted at, after the profit-vest cap
+        bool capApplied;
+        uint256 positionValue; // the LP's remaining shares at the same fold's reported-mark bound (see _positionValue)
+    }
+
+    /// @notice Burns `amount` worth of `lpPos`'s shares at the pool burn price and reports what
+    ///         remains — ONE occupied-book valuation for the price, the forced-exit guards and the
+    ///         post-withdraw value. The single burn implementation behind SwapCore.withdrawCollateral
+    ///         and withdrawCollateralWithValuation; the caller has checked the market exists, the
+    ///         sender is authorized and no expired-unsettled swap sits at the queue head (E415), and
+    ///         performs the token transfer and event afterwards.
+    /// @dev `permissionless` runs the adapter's forced-exit policy on the same valuation (a third
+    ///      party must not be able to crystallize a discount the vault did not choose):
+    ///      - E420 while the profit-vest cap binds beyond the dust band (the un-vested surplus
+    ///        would be left to co-LPs);
+    ///      - E421 while a buyer-side cap binds anywhere, or the accrued-only leg prices above the
+    ///        fair leg — a currently-executable liquidation would lift the pool above the burn;
+    ///      - E422 after the burn when `amount` plus the retained claim falls short of the claim
+    ///        destroyed by more than `leakToleranceWad` of `amount`, floored at
+    ///        1 / MAX_WITHDRAW_ROUNDING_LEAK_DENOM. Both marks value the position at the mark it is
+    ///        REPORTED at — the fold's burn basis plus the spread the exact netted mark can sit
+    ///        above it (BurnQuote.spread) plus the pro-rata claim on the withheld settlement
+    ///        reserve — so a bracketed or margined burn, the reserve and floor pricing all surface
+    ///        as a shortfall instead of cancelling on both sides. The dust-bucket discount is the
+    ///        one slack left out (BucketBoundsLib.DUST_BUCKET_DIVISOR bounds it). Sole-LP pools are
+    ///        exempt: nothing leaves the position.
+    ///      `leakToleranceWad` is what the caller lets the forced exit hand its co-LPs, as a WAD
+    ///      fraction of `amount`: the vault adapter passes the vault's forceDeallocatePenalty. The
+    ///      forcer pays that penalty into the vault, but VaultV2 books it only as interest, at up to
+    ///      the vault's maxRate and shared with its fee recipient and later depositors, while the
+    ///      forfeit lowers realAssets() at once. Remaining depositors are repaid over time and only
+    ///      at a nonzero maxRate; at a maxRate of zero the forfeit is a permanent loss. A caller only
+    ///      ever loosens the guard on its own position.
+    ///      `positionValue` is the remaining shares at the fold's reported-mark bound (_positionValue)
+    ///      on the post-burn totals, plus the position's share of the dust-bucket width the leak
+    ///      check leaves out. It never sits below what getVirtualSharePrice(Conservative) reports for
+    ///      the same shares: equal within the netting margin on a netted book, up to the bracket
+    ///      width above it on a bracketed one. The vault adapter books it as the allocation its caps are checked against,
+    ///      which is why it must not under-state the mark.
+    function withdraw(
+        Types.Market storage market,
+        mapping(uint256 => Types.Bucket) storage buckets,
+        RateIndexLib.RateIndex storage rateIndex,
+        Types.VestingReserve storage vesting,
+        Types.LpPosition storage lpPos,
+        Types.UtilAccumulator storage acc,
+        uint256 utilAvgWindow,
+        uint256 amount,
+        uint256 minCollateralOut,
+        uint256 maxSharesToRedeem,
+        bool permissionless,
+        uint256 leakToleranceWad
+    ) public returns (WithdrawResult memory r) {
+        if (amount == 0) revert Errors.E400();
+        // 1-block vesting: no same-block deposit + withdraw (flash-loan protection).
+        if (lpPos.lastDepositBlock == block.number) revert Errors.E413();
+        Types.Pool storage pool = market.pool;
+        if (pool.totalShares == 0) revert Errors.E407();
+
+        // The index refresh a non-idle pool's pricing depends on happens in the CALLER
+        // (SwapCore._withdraw), which pokes pokeable oracles as it updates — something a library
+        // cannot do, having no way to reach updateMarketRateIndex. Idle pools (lockedCollateral == 0
+        // ⟹ no active swaps ⟹ empty buckets) price oracle-free at totalCollateral / totalShares and
+        // are refreshed by neither. Any new caller of this function owes the same refresh.
+        BurnQuote memory q = _burnQuote(market, buckets, rateIndex, vesting);
+
+        uint256 heldBefore;
+        if (permissionless) {
+            _requireForcedExitOpen(q, lpPos, pool);
+            heldBefore = Math.mulDiv(lpPos.shares, q.burnPrice, WAD)
+                + Math.mulDiv(lpPos.shares, q.spread, pool.totalShares)
+                + _vestingClaim(lpPos.shares, vesting, pool.totalShares);
+        }
+
+        // Profit-vest cap: while the window is active, burn at min(sharePrice, entryPrice). One-
+        // directional (below-anchor exits take the full loss) and uniform across the position.
+        r.sharePrice = q.burnPrice;
+        if (block.timestamp < lpPos.vestEndTimestamp && r.sharePrice > lpPos.entryPrice) {
+            r.sharePrice = lpPos.entryPrice;
+            r.capApplied = true;
+        }
+
+        // Any amount >= the full position value is a full withdrawal (floor rounding leaves dust to
+        // the pool); a smaller amount is exact, with ceil rounding on the shares burned.
+        uint256 fullValue = Math.mulDiv(lpPos.shares, r.sharePrice, WAD);
+        if (amount >= fullValue) {
+            r.sharesRedeemed = lpPos.shares;
+            r.amount = fullValue;
+        } else {
+            r.sharesRedeemed = Math.mulDiv(amount, WAD, r.sharePrice, Math.Rounding.Ceil);
+            r.amount = amount;
+        }
+
+        // Last-LP guard: totalShares must not reach 0 while lockedCollateral > 0 (retain 1 share);
+        // on an idle pool a capped full exit (E417) or an undripped reserve (E419) would orphan
+        // value with no shares to own it, otherwise sweep the rounding dust.
+        if (pool.totalShares == r.sharesRedeemed) {
+            if (pool.lockedCollateral > 0) {
+                if (r.sharesRedeemed == 1) revert Errors.E416();
+                r.sharesRedeemed -= 1;
+                r.amount = Math.mulDiv(r.sharesRedeemed, r.sharePrice, WAD);
+            } else if (r.capApplied) {
+                revert Errors.E417();
+            } else if (vesting.amount > 0 && block.timestamp < vesting.dripEnd) {
+                revert Errors.E419();
+            } else {
+                r.amount = pool.totalCollateral;
+            }
+        }
+
+        if (r.sharesRedeemed == 0) revert Errors.E400();
+        // Share-burn slippage (amount-mode dual of minCollateralOut); checked after the last-LP
+        // guard, which can only lower the burn.
+        if (maxSharesToRedeem != 0 && r.sharesRedeemed > maxSharesToRedeem) revert Errors.E418();
+        if (minCollateralOut > 0 && r.amount < minCollateralOut) revert Errors.E412();
+        // Withheld vesting is not carved out of capacity: every burn is priced net of it, so LPs in
+        // aggregate can never pull more than NAV − outstanding.
+        if (r.amount > pool.totalCollateral - pool.lockedCollateral) revert Errors.E405();
+
+        // Fold the pre-withdrawal total into the utilization EMA before it shrinks, then ratchet
+        // the EMA DOWN to the post-withdrawal pool so a withdraw→redeposit cycle cannot re-enter
+        // fresh liquidity as already seasoned (contracts/CLAUDE.md gotcha 15).
+        Utils.accrueUtilAvg(acc, pool.totalCollateral, utilAvgWindow);
+        lpPos.shares -= r.sharesRedeemed;
+        pool.totalShares -= r.sharesRedeemed;
+        pool.totalCollateral -= r.amount;
+        if (acc.avgTotalCollateral > pool.totalCollateral) {
+            acc.avgTotalCollateral = pool.totalCollateral;
+        }
+
+        uint256 remaining =
+            _positionValue(pool.totalCollateral, pool.totalShares, lpPos.shares, q.pnlLower, q.spread, vesting);
+        // Sole-LP pools are exempt: whatever stays behind returns to the position's own shares.
+        if (permissionless && pool.totalShares != lpPos.shares) {
+            // Already re-based on the post-burn totals: the burned shares took only the burn basis
+            // out, so their slice of the spread now sits with every remaining share.
+            uint256 heldAfter = remaining + _vestingClaim(lpPos.shares, vesting, pool.totalShares);
+            if (heldBefore > r.amount + heldAfter) {
+                uint256 leak = heldBefore - r.amount - heldAfter;
+                if (leakToleranceWad < WAD / MAX_WITHDRAW_ROUNDING_LEAK_DENOM) {
+                    leakToleranceWad = WAD / MAX_WITHDRAW_ROUNDING_LEAK_DENOM;
+                }
+                if (leak > Math.mulDiv(r.amount, leakToleranceWad, WAD)) revert Errors.E422();
+            }
+        }
+        // The reported value adds the dust width the leak check leaves out: the mark can sit that
+        // far above the basis too. Dust means active buckets, so the last-LP guard kept a share.
+        r.positionValue = remaining;
+        if (q.dustWidth != 0) r.positionValue += Math.mulDiv(lpPos.shares, q.dustWidth, pool.totalShares);
+    }
+
+    /// @dev The forced-exit guards that run BEFORE the burn, on the fold that prices it.
+    function _requireForcedExitOpen(
+        BurnQuote memory q,
+        Types.LpPosition storage lpPos,
+        Types.Pool storage pool
+    ) private view {
+        if (block.timestamp < lpPos.vestEndTimestamp) {
+            uint256 entry = lpPos.entryPrice;
+            uint256 band = entry / VEST_DUST_TOLERANCE_DENOM;
+            if (band == 0) band = 1;
+            if (q.burnPrice > entry + band) revert Errors.E420();
+        }
+        // (1) A buyer-side cap binds: not maskable by a co-member's opposite projection. (2) The
+        // accrued-only leg certainly above the fair leg — its LOWER bound clearing the fair leg's
+        // UPPER: defense in depth for a mispriced projection with no executable liquidation. The
+        // fold yields brackets, not exact marks, and the fair bracket is the wider one, so comparing
+        // the two lowers would close the exit on any dispersed book. Directional — the pool-side
+        // over-mark (accrued < fair) is a NAV concern, not a forced-exit risk. Idle pools price both
+        // legs at book value; the vesting deduction shifts both prices alike (its floor clamp could
+        // only hide a gap) and is left out.
+        if (q.capBinds) revert Errors.E421();
+        if (pool.lockedCollateral != 0) {
+            uint256 totalShares = pool.totalShares;
+            uint256 accruedPrice =
+                BucketBoundsLib._computeSharePrice(pool.totalCollateral, totalShares, q.accruedLower, 0);
+            uint256 fairPrice = BucketBoundsLib._computeSharePrice(pool.totalCollateral, totalShares, q.fairUpper, 0);
+            if (accruedPrice > fairPrice + LIQ_GAP_TOLERANCE) revert Errors.E421();
+        }
+    }
+
+    /// @dev A position's pro-rata claim on the still-withheld settlement reserve. The reserve's
+    ///      tokens already sit in pool.totalCollateral and drip into the share price on a fixed
+    ///      schedule that a position staying put collects in full, so a burn destroys it. Mirrors
+    ///      deductVesting's per-share rounding; counted even at the MIN_SHARE_PRICE floor, where
+    ///      the deduction was clamped and the claim IS the position's value.
+    function _vestingClaim(
+        uint256 shares,
+        Types.VestingReserve storage vesting,
+        uint256 totalShares
+    ) private view returns (uint256) {
+        if (shares == 0 || totalShares == 0) return 0;
+        uint256 outstanding = PoolInternalsLib.vestingOutstanding(vesting);
+        if (outstanding == 0) return 0;
+        return Math.mulDiv(shares, Math.mulDiv(outstanding, WAD, totalShares), WAD);
+    }
+
+    /// @dev `shares` at the fold's reported-mark bound in a pool holding `totalCollateral` /
+    ///      `totalShares`: the deducted burn price re-based on the fold's PnL (the burn or mint that
+    ///      moved the totals left the buckets untouched, so the PnL still holds) plus the shares'
+    ///      slice of `spread` (PnL units, pool-wide), the caller's bound on how far the reported mark
+    ///      can sit above that basis. Basis + spread is the formal upper endpoint on a bracketed
+    ///      bucket but only the un-margined netted point on a netted one (BucketBoundsLib.poolBounds),
+    ///      so the result bounds getVirtualSharePrice(Conservative) for the same shares, not the
+    ///      fold's upper endpoint.
+    function _positionValue(
+        uint256 totalCollateral,
+        uint256 totalShares,
+        uint256 shares,
+        int256 pnlLower,
+        uint256 spread,
+        Types.VestingReserve storage vesting
+    ) private view returns (uint256) {
+        if (shares == 0) return 0;
+        uint256 price = deductVesting(
+            BucketBoundsLib._computeSharePrice(totalCollateral, totalShares, pnlLower, 0), vesting, totalShares
+        );
+        return Math.mulDiv(shares, price, WAD) + Math.mulDiv(shares, spread, totalShares);
     }
 
     /// @notice True iff the first still-unsettled swap at/after the queue pointer has expired (or the
@@ -703,14 +1045,21 @@ library VirtualShareLib {
     ///          (poolBacking - liquidatorReward). Anyone can fire it this block, so this, not the
     ///          voluntary early-exit quote, bounds what the buyer can realize.
     ///        - Buyer liquidatable: 0 (liquidator takes the bounty, pool absorbs the collateral).
+    ///          The value therefore steps down by about the bounty in the block the threshold is
+    ///          crossed. That is deliberate: until then the bounty is still recoverable (at expiry,
+    ///          or by early exit where enabled), so writing it down earlier would under-mark the
+    ///          position and let a deposit priced on this value mint below what existing holders
+    ///          can realize.
     ///        - Neither liquidatable: the more conservative of
     ///            (1) the accrued mark-to-market, and
-    ///            (2) the closeout value an immediate `exitSwapEarly` would actually return
-    ///                (see `getBuyerCloseoutValue`).
+    ///            (2) the closeout value (see `getBuyerCloseoutValue`): what an immediate
+    ///                `exitSwapEarly` would return before the early-exit fee (and, on an
+    ///                earlyExitGainCapped market, before the payout cap), since holding to expiry
+    ///                pays neither.
     ///          The accrued-only value (1) ignores the still-locked remaining term, so after an
     ///          adverse base-rate move it can report close to full collateral even though a
     ///          voluntary early exit — the only realization route while nothing is liquidatable —
-    ///          would return far less. Taking the min marks NAV to that realizable closeout.
+    ///          would return far less. Taking the min marks NAV to that closeout.
     ///      Applying the min ONLY while neither side is liquidatable is load-bearing: once the pool
     ///      is liquidatable the closeout can quote below the accrued value while the higher
     ///      liquidation payout is already claimable by anyone, so the min would report below what is
@@ -736,7 +1085,7 @@ library VirtualShareLib {
     ///      calculateEarlyExitSettlement applies the same correction and derives the remaining
     ///      fixed leg as the residual so the full-term payoff is preserved). The closeout floor
     ///      still dominates when a remaining-term move is adverse, since it also carries the
-    ///      remaining leg and the early-exit fee.
+    ///      remaining leg.
     ///      Reaches getSwapNetAmount and the closeout's oracle/early-exit helpers via Utils (all
     ///      public); SwapCore delegatecalls this directly.
     /// @param swapId The swap identifier
@@ -745,7 +1094,8 @@ library VirtualShareLib {
         bytes32 swapId,
         mapping(bytes32 => Types.SwapPosition) storage swapPositions,
         mapping(bytes32 => Types.Market) storage markets,
-        RateIndexLib.RateIndex storage rateIndex
+        RateIndexLib.RateIndex storage rateIndex,
+        mapping(bytes32 => bool) storage earlyExitGainCapped
     ) public view returns (uint256 buyerValue) {
         Types.SwapPosition storage swap = swapPositions[swapId];
         if (swap.entryTimestamp == 0) revert Errors.E500();
@@ -792,9 +1142,9 @@ library VirtualShareLib {
             // absorbs collateral. Both unrecoverable, buyerValue = 0.
         }
 
-        // Live, early-exitable swaps: mark NAV down to the closeout value an immediate early exit
-        // would realize when that is lower than the accrued value above. This is what makes NAV
-        // reflect an adverse remaining-term base-rate move that the accrued MtM is blind to.
+        // Live, early-exitable swaps: mark NAV down to the closeout value (getBuyerCloseoutValue)
+        // when that is lower than the accrued value above. This is what makes NAV reflect an
+        // adverse remaining-term base-rate move that the accrued MtM is blind to.
         // Applies from the entry block onward: a same-block position accrues no MtM yet, so the
         // accrued value is full collateral + bounty, while the closeout already carries the whole
         // remaining-term fee/rate obligation — leaving the markdown off for one block would let a
@@ -808,27 +1158,30 @@ library VirtualShareLib {
         // And skipped once the pool is liquidatable (see the function-level note): the executable
         // liquidation payout already set above, not the lower closeout, is what the buyer realizes.
         if (buyerValue > 0 && !expired && !liquidatable && market.earlyExitAllowed) {
-            uint256 closeoutValue = getBuyerCloseoutValue(swap, market, rateIndex);
+            uint256 closeoutValue = getBuyerCloseoutValue(swap, market, rateIndex, earlyExitGainCapped);
             if (closeoutValue < buyerValue) {
                 buyerValue = closeoutValue;
             }
         }
     }
 
-    /// @notice Read-only buyer payout if a live swap were early-exited this block.
-    /// @dev Mirrors the `isEarlyExit` branch of `settleSwap` without mutating swap, bucket,
+    /// @notice Read-only closeout value of a live swap this block: the early-exit payout before the
+    ///         early-exit fee and the earlyExitGainCapped payout cap.
+    /// @dev Runs the `isEarlyExit` branch of `settleSwap`'s math without mutating swap, bucket,
     ///      pool, escrow, or payout state:
     ///        1. derives the current floating rate from a fresh reference index — the
     ///           view-safe equivalent of the `rateIndex.update()` settlement performs;
     ///        2. reads the remaining-tenor base rate (reverts E611 if the oracle is stale —
     ///           NAV must not fall back to an overstated accrued value);
     ///        3. runs the same `calculateEarlyExitSettlement` math, including adverse
-    ///           remaining-term payments and the early-exit fee;
-    ///        4. converts the net obligation into the buyer payout exactly as `settleSwap`
-    ///           does — collateral net of any payment (capped at posted margin), or plus
-    ///           any pool-side receipt (capped at pool backing), always plus the bounty.
-    ///      For a past-entry swap the result equals the `buyerCollateralReleased` an immediate
-    ///      `exitSwapEarly` would produce. At the entry block itself (`swapDuration == 0`) no exit
+    ///           remaining-term payments, then backs out the fee (or capped-market retained net);
+    ///        4. converts the obligation into the payout exactly as `settleSwap` does —
+    ///           collateral net of any payment (capped at posted margin), or plus any pool-side
+    ///           receipt (capped at pool backing), always plus the bounty.
+    ///      Maturity settlement charges neither the fee nor the cap, so including either would step
+    ///      NAV up at expiry. The value therefore exceeds the `buyerCollateralReleased` an immediate
+    ///      `exitSwapEarly` would produce by what the pool retains on that exit (before caps): an
+    ///      allocator early exit realizes below the mark. At the entry block itself (`swapDuration == 0`) no exit
     ///      is executable — `exitSwapEarly` reverts E506 — so the value is the one-block-forward
     ///      closeout: the floating-rate derivation (which divides by elapsed time) is skipped and
     ///      the closeout is valued from the full-term remaining leg, marking a freshly-opened
@@ -837,7 +1190,8 @@ library VirtualShareLib {
     function getBuyerCloseoutValue(
         Types.SwapPosition storage swap,
         Types.Market storage market,
-        RateIndexLib.RateIndex storage rateIndex
+        RateIndexLib.RateIndex storage rateIndex,
+        mapping(bytes32 => bool) storage earlyExitGainCapped
     ) internal view returns (uint256 buyerValue) {
         uint256 swapDuration = block.timestamp - swap.entryTimestamp;
         uint256 remainingTenor = market.swapTerm - swapDuration;
@@ -866,25 +1220,100 @@ library VirtualShareLib {
             );
         }
 
-        (uint256 netObligation, bool buyerOwes, ) = Utils.calculateEarlyExitSettlement(
+        (uint256 netObligation, bool buyerOwes, uint256 earlyExitFee) = Utils.calculateEarlyExitSettlement(
             market,
             swap,
             swapDuration,
             currentFloatingRate,
             projectedRate,
             freshIndex,
-            convention
+            convention,
+            earlyExitGainCapped
         );
 
-        // Buyer payout, mirroring settleSwap's release logic.
+        // Value the closeout without the early-exit fee (or, on a capped market with the buyer owed,
+        // the retained net, which calculateEarlyExitSettlement reports in the same slot). Maturity
+        // settlement charges neither, so a fee-bearing mark would step up at expiry, a jump a vault
+        // deposit could be timed around. Restored before the caps below, as settlement applies them.
+        netObligation = buyerOwes ? netObligation - earlyExitFee : netObligation + earlyExitFee;
+
         uint256 collateralAndBounty = swap.collateralBalance + swap.liquidationBounty;
         if (buyerOwes) {
+            // Buyer payout, mirroring settleSwap's release logic.
             uint256 paid = netObligation > swap.collateralBalance ? swap.collateralBalance : netObligation;
             buyerValue = collateralAndBounty - paid;
         } else {
+            // Buyer owed. Backing-capped, as settlement pays.
             uint256 received =
                 netObligation > swap.poolCollateralBacking ? swap.poolCollateralBacking : netObligation;
             buyerValue = collateralAndBounty + received;
         }
+    }
+
+    // ============ Buy rate limit (Types.BuyRateLimit) ============
+
+    /// @dev Mirrored in SwapEvents so they appear in the SwapCore ABI.
+    event BuyRateLimitSet(bytes32 indexed marketId, uint64 maxWad);
+    event BuyRateLimitQueued(bytes32 indexed marketId, uint64 maxWad, uint64 eta);
+
+    /// @notice Market-owner setter behind SwapCore.setBuyRateLimit. Tightening (a lower nonzero
+    ///         fraction, or enabling) applies at once and cancels any queued loosening; loosening
+    ///         (a higher fraction, or 0 = disabled) is queued for BUY_RATE_LOOSEN_DELAY. Re-setting the
+    ///         live value is how an owner cancels a queued loosening. Enabling starts from a full
+    ///         budget: buys made while disabled are not counted.
+    function setBuyRateLimit(Types.BuyRateLimit storage l, bytes32 marketId, uint64 maxWad) public {
+        if (maxWad > WAD) revert Errors.E732();
+        uint64 live = _activateBuyRateLimit(l, marketId);
+        if (live != 0 && (maxWad == 0 || maxWad > live)) {
+            uint64 eta = uint64(block.timestamp + SwapFormulas.BUY_RATE_LOOSEN_DELAY);
+            l.pendingMaxWad = maxWad;
+            l.pendingEta = eta;
+            emit BuyRateLimitQueued(marketId, maxWad, eta);
+        } else {
+            l.maxWad = maxWad;
+            l.pendingMaxWad = 0;
+            l.pendingEta = 0;
+            emit BuyRateLimitSet(marketId, maxWad);
+        }
+    }
+
+    /// @notice Charges a buy's locked LP collateral against the market's buy-rate budget; E423 if it
+    ///         doesn't fit. No-op while disabled.
+    /// @dev The budget is sized off the seasoned min(EMA, spot) totalCollateral, projected read-only
+    ///      from `acc` — the same JIT-resistant basis the utilization fee prices on, so a deposit made
+    ///      just before a buy (supplyCollateral accrues on the pre-deposit total) can't raise it.
+    function consumeBuyRateLimit(
+        Types.BuyRateLimit storage l,
+        Types.UtilAccumulator storage acc,
+        bytes32 marketId,
+        uint256 totalCollateral,
+        uint256 utilAvgWindow,
+        uint256 amount
+    ) public {
+        uint256 maxWad = _activateBuyRateLimit(l, marketId);
+        if (maxWad == 0) return;
+        uint256 avg = SwapFormulas.projectUtilAvg(
+            acc.avgTotalCollateral, acc.lastUpdate, totalCollateral, utilAvgWindow, block.timestamp
+        );
+        (uint256 budget, uint256 used) = SwapFormulas.buyRateBudget(
+            l.used, l.lastUpdate, avg < totalCollateral ? avg : totalCollateral, maxWad, block.timestamp
+        );
+        used += amount;
+        if (used > budget) revert Errors.E423();
+        l.used = used;
+        l.lastUpdate = uint64(block.timestamp);
+    }
+
+    /// @dev Promotes a matured queued loosening into maxWad (emitting BuyRateLimitSet, so indexers never
+    ///      have to schedule the eta) and returns the live limit.
+    function _activateBuyRateLimit(Types.BuyRateLimit storage l, bytes32 marketId) private returns (uint64) {
+        uint64 eta = l.pendingEta;
+        if (eta == 0 || block.timestamp < eta) return l.maxWad;
+        uint64 live = l.pendingMaxWad;
+        l.maxWad = live;
+        l.pendingMaxWad = 0;
+        l.pendingEta = 0;
+        emit BuyRateLimitSet(marketId, live);
+        return live;
     }
 }

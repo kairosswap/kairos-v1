@@ -20,6 +20,9 @@ import { Utils } from "../contracts/lib/Utils.sol";
 ///         (and underflowing any non-saturating consumer). This exercises the `amount > free` branch
 ///         the reviewer flagged as reasoned-but-untested; the invariant assertions FAIL if the clamp
 ///         is ever removed, locking the solvency floor against a silent refactor.
+///
+///         Also pins the drip-horizon cap: _bookVesting clamps the term it is handed to MAX_VEST_DRIP,
+///         measured from the booking instant, and blending keeps the later of the live and new horizons.
 contract VestingClampTest is Test {
     Types.VestingReserve internal v;
     Types.Pool internal pool;
@@ -113,5 +116,74 @@ contract VestingClampTest is Test {
         // and the NAV read never reverts / never drops below the floor
         uint256 price = VirtualShareLib.deductVesting(1e18, v, pool.totalShares);
         assertGe(price, Utils.MIN_SHARE_PRICE, "NAV read stays solvent");
+    }
+
+    // ── Drip-horizon cap ──────────────────────────────────────────────────
+
+    uint256 internal constant T0 = 1_700_000_000; // fixed anchor: block.timestamp reads inline across warps
+
+    /// A canceled term longer than MAX_VEST_DRIP drips over MAX_VEST_DRIP, measured from the booking
+    /// instant: the reserve is gone exactly at the cap, not at the term.
+    function test_bookVesting_capsHorizonAtMaxVestDrip() public {
+        _reset(1_000e6, 1_000e18);
+        vm.warp(T0);
+        uint256 term = 365 days;
+        assertGt(term, PoolInternalsLib.MAX_VEST_DRIP, "positive control: the term must exceed the cap");
+
+        uint256 booked = PoolInternalsLib._bookVesting(v, pool, 100e6, term);
+        assertEq(booked, 100e6, "well within free: books in full");
+        assertEq(uint256(v.dripStart), T0, "dripStart is the booking instant");
+        assertEq(uint256(v.dripEnd), T0 + PoolInternalsLib.MAX_VEST_DRIP, "dripEnd clamped to MAX_VEST_DRIP");
+
+        // Linear over the CAPPED horizon: half gone at the cap's midpoint, all gone at the cap.
+        vm.warp(T0 + PoolInternalsLib.MAX_VEST_DRIP / 2);
+        assertEq(PoolInternalsLib.vestingOutstanding(v), 50e6, "half dripped at the cap midpoint");
+        vm.warp(T0 + PoolInternalsLib.MAX_VEST_DRIP);
+        assertEq(PoolInternalsLib.vestingOutstanding(v), 0, "fully dripped at the cap");
+    }
+
+    /// A canceled term at or below the cap keeps its own horizon: the cap is a ceiling, never a floor.
+    function test_bookVesting_shortHorizonUncapped() public {
+        _reset(1_000e6, 1_000e18);
+        vm.warp(T0);
+        PoolInternalsLib._bookVesting(v, pool, 100e6, 10 days);
+        assertEq(uint256(v.dripEnd), T0 + 10 days, "short term keeps its own horizon");
+
+        _reset(1_000e6, 1_000e18);
+        PoolInternalsLib._bookVesting(v, pool, 100e6, PoolInternalsLib.MAX_VEST_DRIP);
+        assertEq(uint256(v.dripEnd), T0 + PoolInternalsLib.MAX_VEST_DRIP, "term equal to the cap is unchanged");
+    }
+
+    /// Blending under the cap: the combined reserve re-bases to now and keeps the LATER horizon. A
+    /// short second booking never pulls a live horizon in; a long one extends it, but only to
+    /// MAX_VEST_DRIP past ITS booking instant.
+    function test_bookVesting_blendKeepsLaterHorizon() public {
+        _reset(1_000e6, 1_000e18);
+        vm.warp(T0);
+        PoolInternalsLib._bookVesting(v, pool, 90e6, 365 days); // dripEnd T0 + cap
+
+        // 10d in, a third has dripped. A 5-day booking would end at T0+15d — earlier than the live
+        // horizon — so the horizon holds and the blended amount re-bases to now.
+        vm.warp(T0 + 10 days);
+        assertEq(PoolInternalsLib.vestingOutstanding(v), 60e6, "positive control: a third has dripped");
+        PoolInternalsLib._bookVesting(v, pool, 50e6, 5 days);
+        assertEq(uint256(v.dripStart), T0 + 10 days, "re-based to the second booking");
+        assertEq(uint256(v.dripEnd), T0 + PoolInternalsLib.MAX_VEST_DRIP, "shorter booking never pulls the horizon in");
+        assertEq(v.amount, 110e6, "live remainder + new booking");
+
+        // A long booking 10d later extends the horizon — to now + cap, not now + term.
+        vm.warp(T0 + 20 days);
+        PoolInternalsLib._bookVesting(v, pool, 10e6, 365 days);
+        assertEq(
+            uint256(v.dripEnd),
+            T0 + 20 days + PoolInternalsLib.MAX_VEST_DRIP,
+            "extension is capped from its own booking instant"
+        );
+    }
+
+    /// zz_POCs/AccruedMintProjectedExitGainPoC's attacker-profit bound is calibrated to this value (a
+    /// shorter horizon drips faster). Changing the constant must re-base that PoC first.
+    function test_maxVestDrip_calibrationPin() public pure {
+        assertEq(PoolInternalsLib.MAX_VEST_DRIP, 30 days, "re-base AccruedMintProjectedExitGainPoC before changing MAX_VEST_DRIP");
     }
 }

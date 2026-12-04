@@ -113,6 +113,8 @@ contract ProtocolFeeForegoTest is BaseTest {
             false,
             1,
             Types.RateConvention.Cumulative,
+            0, // buyRateLimitWad
+            false, // capEarlyExitGain
             acceptedFeeToken, // expectedFeeToken (accept whatever the test configured)
             acceptedFeeAmount, // maxFeeAmount
             block.timestamp // deadline
@@ -140,6 +142,8 @@ contract ProtocolFeeForegoTest is BaseTest {
             false,
             1,
             Types.RateConvention.Cumulative,
+            0, // buyRateLimitWad
+            false, // capEarlyExitGain
             acceptedFeeToken, // expectedFeeToken (accept whatever the test configured)
             acceptedFeeAmount, // maxFeeAmount
             block.timestamp // deadline

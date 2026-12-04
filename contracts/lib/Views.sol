@@ -2,7 +2,7 @@
 pragma solidity 0.8.34;
 
 import { Types } from "../interfaces/Types.sol";
-import { IRateOracle, ICumulativeRateOracle } from "../interfaces/External.sol";
+import { IRateOracle } from "../interfaces/External.sol";
 import { Errors } from "./Errors.sol";
 import { SwapFormulas } from "./SwapFormulas.sol";
 import { Utils } from "./Utils.sol";
@@ -81,6 +81,11 @@ interface ISwapCore {
 
     // Public constant: EMA horizon for utilization-fee seasoning
     function UTIL_AVG_WINDOW() external view returns (uint256);
+
+    // Auto-generated getter for public mapping(bytes32 => Types.BuyRateLimit) buyRateLimit
+    function buyRateLimit(
+        bytes32 marketId
+    ) external view returns (uint64 maxWad, uint64 pendingMaxWad, uint64 pendingEta, uint64 lastUpdate, uint256 used);
 
     function getPoolMintAndBurnPrice(bytes32 marketId) external view returns (uint256 mintPrice, uint256 burnPrice);
 
@@ -559,6 +564,30 @@ contract Views {
     }
 
     /**
+     * @notice LP collateral buys can still lock right now under the market's buy-rate limit, as
+     *         VirtualShareLib.consumeBuyRateLimit would compute it. Compare against the LP collateral a
+     *         buy locks (SwapFormulas.calculateLPCollateral), not its notional.
+     * @return maxWad The live limit (a queued loosening past its eta counts as live); 0 = disabled
+     * @return remaining Unused budget in token units; type(uint256).max while disabled
+     */
+    function previewBuyRateLimit(bytes32 marketId) external view returns (uint64 maxWad, uint256 remaining) {
+        Types.Market memory market = _fetchMarket(marketId);
+        require(market.exists, "Market does not exist");
+        Types.BuyRateLimit memory l;
+        (l.maxWad, l.pendingMaxWad, l.pendingEta, l.lastUpdate, l.used) = core.buyRateLimit(marketId);
+        maxWad = SwapFormulas.liveBuyRateMax(l, block.timestamp);
+        if (maxWad == 0) return (0, type(uint256).max);
+        (uint256 avg, uint64 last) = core.utilAcc(marketId);
+        uint256 spotTotal = market.pool.totalCollateral;
+        uint256 projected =
+            SwapFormulas.projectUtilAvg(avg, last, spotTotal, core.UTIL_AVG_WINDOW(), block.timestamp);
+        (uint256 budget, uint256 used) = SwapFormulas.buyRateBudget(
+            l.used, l.lastUpdate, projected < spotTotal ? projected : spotTotal, maxWad, block.timestamp
+        );
+        remaining = budget > used ? budget - used : 0;
+    }
+
+    /**
      * @notice Read-only preview of the utilization fee SwapCore.buySwap would charge for
      *         `notionalAmount`, priced against seasoned (EMA) liquidity exactly as the live path.
      * @dev Off-chain callers must use this rather than reimplementing the curve: the fee is priced
@@ -825,7 +854,7 @@ contract Views {
      *         each LP owns `shares / totalShares` of it. This is display/valuation data, not a
      *         separately claimable balance — the value drips back into the share price by `dripEnd`.
      * @dev Rounding mirrors VirtualShareLib.deductVesting exactly (floor the per-share deduction,
-     *      then multiply by shares and floor again — the KairosMarketAdapter._heldValue identity),
+     *      then multiply by shares and floor again — the VirtualShareLib._vestingClaim identity),
      *      so `burn value + claim` never exceeds the undeducted book value. At the MIN_SHARE_PRICE
      *      floor the deduction may itself have been clamped, in which case the raw pro-rata figure
      *      reported here can exceed what the deducted price actually withheld.
@@ -955,7 +984,7 @@ contract Views {
     struct LpDashboardEntry {
         bytes32 marketId;
         Types.LpPosition position;
-        uint256 burnValue; // full-exit value: burn price with the per-LP profit-vest cap applied
+        uint256 burnValue; // every share (incl. a last-LP retained one) at the burn price, per-LP vest cap applied
         uint256 fairValue; // shares × fairPrice / WAD — informational midpoint, non-transactable
         uint256 mintPrice;
         uint256 burnPrice; // pool burn price BEFORE the per-LP cap (burnValue embeds the cap)

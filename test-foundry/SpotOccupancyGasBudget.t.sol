@@ -15,22 +15,21 @@ import { console } from "forge-std/console.sol";
 ///         Every regime is gated ISOLATED (`forge test --isolate`; --gas-report is NOT isolation).
 ///         The binding CI enforcement is the dedicated "Run occupancy gas gates ISOLATED" step in
 ///         .github/workflows/foundry-tests.yaml — see MaxOccupancyGasBudget's header:
-///           (a) CALM (2x leverage, +-2bp wiggle -> the netting certificate FIRES on every narrow
-///               bucket): a perf regression against CALM_BUDGET.
-///           (b) MAX-DISPERSION (MAX_LEVERAGE, members straddle the FULL band width -> the cert MISSES
-///               and the expensive corner enumeration runs on every narrow bucket): the funds-safety
-///               gate. This is the adversarial worst case an attacker can pin; it MUST stay under
-///               EIP-7825's 16,777,216 per-tx cap or an LP withdraw can revert (funds-lock DoS). The
-///               calm path alone is NOT a safe gate — it under-measures max-dispersion by
-///               ~0.8-0.9M per convention and the single-mark books by ~1.5-1.6M.
+///           (a) CALM (2x leverage, +-2bp wiggle -> every narrow bucket nets): a perf regression
+///               against CALM_BUDGET.
+///           (b) MAX-DISPERSION (MAX_LEVERAGE, members straddle the FULL band width -> every narrow
+///               bucket brackets): the funds-safety gate; it MUST stay under EIP-7825's 16,777,216
+///               per-tx cap or an LP withdraw can revert (funds-lock DoS). No regime bounds the
+///               others (calm nets, max-dispersion brackets, single-mark does both across the
+///               book), so each is gated.
 ///           (c) SINGLE-MARK (2x leverage, full band-width dispersion, near-flat floating rate, tenor
 ///               rate decoupled at valuation): every narrow bucket fails the FAIR gate clauses while
 ///               the ACCRUED clauses pass on the young half of the book, which nets the accrued mark
 ///               under the per-mark gate (netted trio, fair tail skipped) on top of the enumeration
 ///               (see MaxOccupancyGasBudget.test_gas_singleMarkBook for the full geometry note).
-///               Measures ABOVE (b) on every convention (isolated: SpotCompound 13.83M vs 13.09M,
-///               SpotRate 12.97M vs 12.26M) and is gated directly against the HARD cap; the
-///               book-wide binding worst case is the Cumulative twin (15.33M).
+///               Measures ABOVE (b) on every convention (isolated: SpotCompound 10.76M vs 10.04M,
+///               SpotRate 10.21M vs 9.52M) and is gated directly against the HARD cap; the
+///               Cumulative twin measures 12.23M.
 contract SpotOccupancyGasBudget is BaseTest {
     uint256 internal constant RAY = 1e27;
     uint256 internal constant YEAR = 365 days;
@@ -42,8 +41,8 @@ contract SpotOccupancyGasBudget is BaseTest {
     uint256 internal constant HARD_CAP = 16_777_216; // EIP-7825 per-tx gas cap (the funds-safety limit)
     // Both Spot books run with all four box dimensions live, the risk premium included — see the
     // rationale on MaxOccupancyGasBudget. _assertPremiumAxisLive pins it on every measured book.
-    uint256 internal constant CALM_BUDGET = 12_800_000; // regression alarm for the cert-FIRING calm path at 63 sub-buckets (isolated: SpotRate 11.90M / SpotCompound 12.69M incl. the per-mark netting trio on the calm books' day-0 fair-bound low bands and the mass-cap pair screen on the bracketed columns) + margin
-    uint256 internal constant WORST_BUDGET = 13_700_000; // max-dispersion (cert-MISS) ceiling; < HARD_CAP (16.777M) with wide drift margin. Isolated worst (band-0 ±MIN_RATE straddle): SpotRate 12.78M / SpotCompound 13.61M (incl. the mass-cap pair screen) + margin
+    uint256 internal constant CALM_BUDGET = 10_010_000; // regression alarm for the netting calm path at 63 sub-buckets (isolated: SpotRate 9.39M / SpotCompound 9.96M incl. the clamp envelope on the open-band columns, the per-mark netting trio on the calm books' day-0 fair-bound low bands and the mass-cap pair screen on the bracketed columns) + margin
+    uint256 internal constant WORST_BUDGET = 10_090_000; // max-dispersion (bracketed) ceiling; < HARD_CAP (16.777M) with wide drift margin. Isolated worst (band-0 ±MIN_RATE straddle): SpotRate 9.52M / SpotCompound 10.04M (incl. the mass-cap pair screen and the clamp envelope) + margin
     int256 internal constant SINGLEMARK_PROJ = 0.005e18; // decoupled valuation-time tenor rate: under half of band 1's low edge, so every narrow band clears the day-0 fair-bind threshold r > proj*lev/(lev-1) = 2*proj at 2x
     int256 internal constant SINGLEMARK_FLOAT = 0.002e18; // near-flat floating spot rate: buyers accrue ~their full fixed leg, twice the 2x-leverage cap over a term
 
@@ -52,7 +51,7 @@ contract SpotOccupancyGasBudget is BaseTest {
     MockOracle internal floatO;
     MockOracle internal rpO; // live risk-premium oracle — see _premiumAt
     bytes32 internal mkt;
-    bool internal maxSpread; // false -> calm center+-2bp (cert fires); true -> full-width band edges (cert misses)
+    bool internal maxSpread; // false -> calm center+-2bp (nets); true -> full-width band edges (brackets)
     bool internal singleMark; // true -> near-flat floating rate during fill + tenor rate decoupled at valuation (regime (c))
 
     address internal incumbent = makeAddr("incumbent");
@@ -83,7 +82,7 @@ contract SpotOccupancyGasBudget is BaseTest {
             address(refO), address(fixedO), address(floatO), address(token),
             leverage, TERM, 0.01e18, 0.7e18, 0, true, 0, 0.05e18, NBUCK, BI,
             address(rpO), address(rpO), false, 1,
-            conv, address(0), type(uint256).max, type(uint256).max
+            conv, 0, false, address(0), type(uint256).max, type(uint256).max
         );
         _fund(incumbent, 100_000_000e6);
         vm.prank(incumbent);
@@ -107,9 +106,8 @@ contract SpotOccupancyGasBudget is BaseTest {
     }
 
     /// @dev FULL-WIDTH band edges: the two per-bucket members straddle the whole band (max in-band
-    ///      dispersion), which at MAX_LEVERAGE forces the certificate to MISS (binding needs spread
-    ///      >= rate/leverage; at 12x that collapses on every narrow band), so the expensive corner
-    ///      enumeration runs. whichHi=false -> band low edge, true -> band high edge.
+    ///      dispersion), which at MAX_LEVERAGE makes every narrow band bracket (binding needs spread
+    ///      >= rate/leverage; at 12x that collapses on every narrow band). whichHi=false -> band low edge, true -> band high edge.
     function _bandEdge(uint256 b, bool whichHi) internal pure returns (int256) {
         if (b == 0) return whichHi ? int256(0.015e18) : -int256(0.20e18); // low open cap straddling ±MIN_RATE (kink injection: nA = 4; ~300k costlier isolated than the two-negatives config — binding worst case)
         if (b == 1) return whichHi ? int256(0.0228e18) : int256(0.015e18 + 1);
@@ -288,7 +286,7 @@ contract SpotOccupancyGasBudget is BaseTest {
         require(vm.revertToState(snap), "revert");
     }
 
-    /// (a) CALM regression: 2x leverage, cert fires on every narrow bucket, 63 sub-buckets.
+    /// (a) CALM regression: 2x leverage, every narrow bucket nets, 63 sub-buckets.
     function _probeCalm(Types.RateConvention conv, string memory label) internal {
         console.log(label);
         maxSpread = false;
@@ -299,27 +297,19 @@ contract SpotOccupancyGasBudget is BaseTest {
     }
 
     /// (b) MAX-DISPERSION funds-safety gate: MAX_LEVERAGE, members straddle the full band width so
-    ///     the cert misses and the corner enumeration runs on every narrow bucket. This is the true
-    ///     worst case; it must stay under the EIP-7825 hard cap (a withdraw over it reverts -> DoS).
+    ///     every narrow bucket brackets; it must stay under the EIP-7825 hard cap (a withdraw over it
+    ///     reverts -> DoS).
     function _probeWorstCase(Types.RateConvention conv, string memory label) internal {
         console.log(label);
-        // Pure-netting baseline: SAME notional / occupancy at LOW leverage (2x, thick collateral) with
-        // tiny dispersion, so the certificate FIRES on every narrow bucket (netting, enumeration
-        // skipped). At MAX_LEVERAGE even a calm bucket cap-binds, so the netting baseline must be taken
-        // at low leverage.
-        maxSpread = false;
-        (uint256 gNet,) = _measure(conv, 6, WORST_NOTIONAL, 2e18);
-        // Worst case: MAX_LEVERAGE + members straddle the full band width -> the cert MISSES on every
-        // narrow bucket -> corner enumeration.
         maxSpread = true;
+        // Regime pin: a regression that makes this book net would gate a cheaper regime than intended.
+        uint256 snap = _buildBook(conv, 6, WORST_NOTIONAL, uint64(Utils.MAX_LEVERAGE));
+        assertTrue(swapCore.anyBucketCapBinds(mkt), "max-dispersion book must bracket (a buyer cap can bind)");
+        require(vm.revertToState(snap), "revert");
         (uint256 gW, uint256 gS) = _measure(conv, 6, WORST_NOTIONAL, uint64(Utils.MAX_LEVERAGE));
         maxSpread = false;
-        console.log("  63 sub-buckets  netting-baseline(2x) / max-dispersion(12x) withdraw gas:", gNet, gW);
+        console.log("  63 sub-buckets  max-dispersion(12x) withdraw gas:", gW);
         if (gW > HARD_CAP) console.log("  >>> OVER EIP-7825 HARD CAP by:", gW - HARD_CAP);
-        // The gate is only meaningful if the worst case actually takes the ENUMERATION path. Same
-        // occupancy, so this delta is the corner-enumeration cost the cert skips when it fires — a
-        // regression that makes the "worst case" net (the blind spot this gate closes) fails here.
-        assertGt(gW, gNet + 300_000, "worst-case must exercise cert-miss enumeration, not pure netting");
         assertLt(gW, WORST_BUDGET, "worst-case Spot withdraw must stay inside the regression budget (EIP-7825 headroom guard)");
         assertLt(gS, WORST_BUDGET, "worst-case Spot supply must stay inside the regression budget (EIP-7825 headroom guard)");
     }
@@ -332,23 +322,22 @@ contract SpotOccupancyGasBudget is BaseTest {
     ///     prices above (b). See MaxOccupancyGasBudget.test_gas_singleMarkBook for why this young/old
     ///     mixture is the adversarial frontier at the E729 ceiling.
     ///
-    ///     Asserted against the HARD cap, not WORST_BUDGET, mirroring the Cumulative twin (the
-    ///     book-wide binding worst case at 15.33M): SpotCompound measures 13.83M isolated here
-    ///     (SpotRate 12.97M).
+    ///     Asserted against the HARD cap, not WORST_BUDGET, mirroring the Cumulative twin (12.23M):
+    ///     SpotCompound measures 10.76M isolated here (SpotRate 10.21M).
     function _probeSingleMark(Types.RateConvention conv, string memory label) internal {
         console.log(label);
-        // Netting baseline for the enumeration-path assert: same notional/occupancy, calm + coupled.
-        maxSpread = false;
-        (uint256 gNet,) = _measure(conv, 6, WORST_NOTIONAL, 2e18);
+        // Max-dispersion reference at the same leverage: the single-mark book must price ABOVE it —
+        // the young half pays the netted trio on top of the enumeration.
         maxSpread = true;
+        (uint256 gMaxDisp,) = _measure(conv, 6, WORST_NOTIONAL, 2e18);
         singleMark = true;
         (uint256 gW, uint256 gS) = _measure(conv, 6, WORST_NOTIONAL, 2e18);
         maxSpread = false;
         singleMark = false;
-        console.log("  63 sub-buckets  netting-baseline(2x) / single-mark(2x) withdraw gas:", gNet, gW);
+        console.log("  63 sub-buckets  max-dispersion(2x) / single-mark(2x) withdraw gas:", gMaxDisp, gW);
         console.log("  single-mark supply gas:", gS);
         if (gW > HARD_CAP) console.log("  >>> OVER EIP-7825 HARD CAP by:", gW - HARD_CAP);
-        assertGt(gW, gNet + 300_000, "single-mark book must exercise the enumeration path, not pure netting");
+        assertGt(gW, gMaxDisp, "single-mark book must price above max-dispersion (young half pays the netted trio)");
         assertLt(gW, HARD_CAP, "single-mark Spot withdraw must stay under the EIP-7825 cap");
         assertLt(gS, HARD_CAP, "single-mark Spot supply must stay under the EIP-7825 cap");
     }

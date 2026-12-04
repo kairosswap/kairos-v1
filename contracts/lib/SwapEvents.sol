@@ -21,9 +21,10 @@ contract SwapEvents {
         bytes32 correspondingMarketId
     );
 
-    /// @dev `sharePrice` is the burn mark returned by `VirtualShareLib.poolMintAndAnchorPrices` as
-    ///      `anchorPrice` (vesting-deducted); `mintPrice` is the same call's undeducted mint leg, and
-    ///      is what the shares were actually minted at (amount/sharesMinted). `mintPrice >= sharePrice`
+    /// @dev `sharePrice` is the burn mark returned by `VirtualShareLib.quoteDeposit` as `anchorPrice`
+    ///      (vesting-deducted; the leg `poolMintAndAnchorPrices` also returns); `mintPrice` is the
+    ///      same call's undeducted mint leg, and is what the shares were actually minted at
+    ///      (amount/sharesMinted). `mintPrice >= sharePrice`
     ///      is pinned by MintBurnPriceTable.t.sol. The two are equal in several ordinary states, so a
     ///      gap between them is not by itself a signal — see that suite for the per-regime table.
     event CollateralSupplied(
@@ -52,9 +53,10 @@ contract SwapEvents {
     /// @dev Emitted when an early exit diverts a NAV crystallization into the market's vesting
     ///      reserve, so the settlement jump can't be captured JIT. No tokens move: `amount` stays in
     ///      pool.totalCollateral. The withholding is applied by `VirtualShareLib.deductVesting`,
-    ///      whose only consumers are `computeVirtualSharePrice`, `poolSharePrice`, and the ANCHOR
-    ///      (burn) leg of `poolMintAndAnchorPrices` — the mint leg and every other read are
-    ///      undeducted. `amount` is what was actually booked, which `_bookVesting` clamps to the
+    ///      whose only consumers are `computeVirtualSharePrice`, `poolSharePrice`, and the burn legs
+    ///      of the fused fold (the anchor price of `poolMintAndAnchorPrices` / `quoteDeposit` and
+    ///      the position values `withdraw` and `quoteDeposit` report) — the mint leg and every other
+    ///      read are undeducted. `amount` is what was actually booked, which `_bookVesting` clamps to the
     ///      un-withheld collateral. It decays to zero by `dripEnd`; a later crystallization re-bases
     ///      the schedule, so this event's `dripEnd` can be superseded.
     event EarlyExitValueVested(
@@ -76,6 +78,20 @@ contract SwapEvents {
         uint256 amount,
         uint64 dripEnd
     );
+
+    /// @dev Emitted whenever a market's live buy-rate limit changes: a nonzero createMarket value, an
+    ///      immediate set (tightening, enabling, or re-setting the live value, which cancels a queued
+    ///      loosening), and the promotion of a queued loosening at or after its eta (lazily, by the
+    ///      next buy or setter call on the market). 0 = disabled. See Types.BuyRateLimit.
+    event BuyRateLimitSet(bytes32 indexed marketId, uint64 maxWad);
+
+    /// @dev Emitted when a looser buy-rate limit (0 = disabled) is queued. It is live from `eta`; the
+    ///      promotion emits BuyRateLimitSet, unless superseded by a later Set or Queued.
+    event BuyRateLimitQueued(bytes32 indexed marketId, uint64 maxWad, uint64 eta);
+
+    /// @dev Emitted once per side at createMarket when the early-exit payout cap is on; absent means
+    ///      off. Immutable. See SwapCore.earlyExitGainCapped.
+    event EarlyExitGainCapped(bytes32 indexed marketId);
 
     /// @dev Emitted when `_bookVesting`'s solvency clamp withheld less than the full crystallization
     ///      jump (pool underwater, `totalCollateral < live` reserve). `clipped` is the unwithheld
@@ -159,7 +175,7 @@ contract SwapEvents {
         uint8 netRecipient, // 0 = LP receives, 1 = buyer receives
         uint256 floatingPayment, // UNSIGNED accrued-leg magnitude; partial/display-only — see notice above
         uint256 fixedPayment, // UNSIGNED accrued-leg magnitude; partial/display-only — see notice above
-        uint256 earlyExitFee, // fee actually retained; may be < configured fee (even 0) when payout is backing-capped; 0 for non-early-exit closures
+        uint256 earlyExitFee, // early exit only, else 0. Buyer owes: the fee actually retained, may be < configured (even 0) when collateral-capped. Buyer owed (netRecipient == 1): the fee retained, backing-capped; on an earlyExitGainCapped market, the whole forfeited net, backing-capped — amountSettled is 0 and the buyer receives only what they posted
         int256 floatingRate, // annualized floating rate realized over the period (WAD, 1e18 = 100%, can be negative)
         int256 netSettlement, // signed realized net transfer (buyer perspective); = ±amountSettled per netRecipient
         uint256 liquidatorReward // paid to the liquidator; 0 unless closureType == 2 — see param doc above

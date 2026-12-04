@@ -1,11 +1,11 @@
 {
   "repo": "kairos-protocol-bounty",
-  "sourceRepoCommit": "60e4084a44509ee4abf3fee00cdeaad6f8ce5c58",
-  "generatedAt": "2026-09-14T16:17:29.981Z",
+  "sourceRepoCommit": "115485d719dd9705609c32480c3a8103ce77c916",
+  "generatedAt": "2026-12-04T21:02:54.187Z",
   "counts": {
     "listed": 32,
     "dependencies": 0,
-    "testSupport": 213,
+    "testSupport": 239,
     "docs": 6
   },
   "files": [
@@ -19,16 +19,16 @@
     {
       "path": "contracts/SwapCore.sol",
       "source": "listed",
-      "nsloc": 849,
-      "gitBlobSha": "8aa287672d2427c6d3f9ae51d74e0a14116609ed",
-      "sha256": "82ea325bab26441444ce5f90e89f9bffb79b5e9c4ba3e22bc0eb5b0552b31c81"
+      "nsloc": 868,
+      "gitBlobSha": "2ebf8dabb1576eb328e75f76f66d5fa63cf076a7",
+      "sha256": "734cedd63ba9c0b3c0087a2cc43585f8ba4eedb742ed5b4051b58f83b6bd98a4"
     },
     {
       "path": "contracts/SwapPositionWrapper.sol",
       "source": "listed",
       "nsloc": 259,
-      "gitBlobSha": "210bdba287f9a613992b47a1996245e2388bfe92",
-      "sha256": "ffcbe4fd480998f833e3216f61cc124e788cb02b23a46d186ef5752ecf58f983"
+      "gitBlobSha": "c909cba3c0322303cec6dbcd2dbf0685b5868b21",
+      "sha256": "037c7dfd6caa75ad699061a894e31bd3ff58045e9db5f042cbff7b3db4311663"
     },
     {
       "path": "contracts/SwapStore.sol",
@@ -47,16 +47,16 @@
     {
       "path": "contracts/interfaces/External.sol",
       "source": "listed",
-      "nsloc": 68,
-      "gitBlobSha": "8b123d08e08bba241799e7d955f95247f4685842",
-      "sha256": "75690e3c158e5886467380d4525e7ad00f758ed1a444874bf4bf51ca0715a9e0"
+      "nsloc": 38,
+      "gitBlobSha": "f4ca83d554a9c599ace628160f74ba0ab402cca1",
+      "sha256": "b5fed088da2bf15ca0a3db08a2115684c9b5e54d45c90308dd401766e6b15ca5"
     },
     {
       "path": "contracts/interfaces/ISwapCore.sol",
       "source": "listed",
-      "nsloc": 118,
-      "gitBlobSha": "9805f8af1a3cafbcca54efa70ed4eb95757136c5",
-      "sha256": "4acb5544b53f925f407ccfc64ff654fc3c9aad514d714358df7ad44721ec2bca"
+      "nsloc": 129,
+      "gitBlobSha": "176d60f7a5bdb8631cd2a49c03a8b0233eb77378",
+      "sha256": "a6aa50e0f2131d29b06825f7992fce95da2a487ead6e098cdc978780b946ad33"
     },
     {
       "path": "contracts/interfaces/ISwapPositionWrapper.sol",
@@ -68,86 +68,86 @@
     {
       "path": "contracts/interfaces/Types.sol",
       "source": "listed",
-      "nsloc": 145,
-      "gitBlobSha": "bbb7ba95e1b1bf8b2c1dfdb1da720d6902abdb20",
-      "sha256": "1c57c9deda11aff6b33cc67890c1b0012c94e98637d6e8da8816a8e7e5fc1b4a"
+      "nsloc": 153,
+      "gitBlobSha": "4841a8a2433662af22155fa2c6eb6753c1601a8d",
+      "sha256": "d37fc155b8ee4425e759317eed26fba5e0b8aec7a1cccf844f323a6d52b01738"
     },
     {
       "path": "contracts/lib/BucketBoundsLib.sol",
       "source": "listed",
-      "nsloc": 481,
-      "gitBlobSha": "f5f6278feefc31e232a82fd008b37411e8221189",
-      "sha256": "6a2724fb02fb9de7c1ec2cd0504579a267454e0fa46dca1551418b31fd30f907"
+      "nsloc": 579,
+      "gitBlobSha": "041f64c99b536b77875b3a238e210fd0995cb9c6",
+      "sha256": "af70656365aaceaf923defaed751662160dc41a5b98c248e4cb466f7ff4c2af1"
     },
     {
       "path": "contracts/lib/Errors.sol",
       "source": "listed",
-      "nsloc": 88,
-      "gitBlobSha": "38d8090ec0489820bcd62d695ac59159a51e8e5a",
-      "sha256": "d03baf3445ee039fe58f5ffe4bdbc8ca3ebc8f5b770959f6c04fb0553c4a50a0"
+      "nsloc": 94,
+      "gitBlobSha": "99f445017f2269b8559db84909fd6920e887de88",
+      "sha256": "d133766557f1e46304acf74dab77aad8adac2e747275ebf9aae0e1cd98bd350f"
     },
     {
       "path": "contracts/lib/OraclePokeLib.sol",
       "source": "listed",
-      "nsloc": 55,
-      "gitBlobSha": "8d2240c8fa6076232cffb2d6caf5cc3c4c9adbea",
-      "sha256": "f504e77bc21922a37c85a44471bb4aecd0ec71176d4df92765c4f3596515a28d"
+      "nsloc": 75,
+      "gitBlobSha": "50d8f018732057e03b83dcf16a1e4dbae5d1d34e",
+      "sha256": "3cb9fd052efa41da97069fd25019cedd4397ccbc155b60942f90fb7e4d10acb0"
     },
     {
       "path": "contracts/lib/PoolInternalsLib.sol",
       "source": "listed",
-      "nsloc": 289,
-      "gitBlobSha": "0ed28e78686e2fd1b010b9f19cfddc2d37fc949d",
-      "sha256": "4575e18525b332fd98b171bb984ffcf033c90982586989e95a1c6d5112bd3eb7"
+      "nsloc": 404,
+      "gitBlobSha": "9326557e6c956b798f5931a6da18b1fb8f860e90",
+      "sha256": "06926ac2744529dedbac44d18c75626bd705dfa9b90ca644310b0700211a03e7"
     },
     {
       "path": "contracts/lib/RateIndexLib.sol",
       "source": "listed",
-      "nsloc": 268,
-      "gitBlobSha": "53e218c67c911a105a8be2d984ddefc300e72ec4",
-      "sha256": "d63e5b56e81073e79fffff3c5b98cf74e3e84afc268406291de55c2ab2a884a3"
+      "nsloc": 272,
+      "gitBlobSha": "473b9d1567fb1082d7bfa6d9ebec5ec0b5f784fb",
+      "sha256": "38d64b3d728dda2dd147c797fbbad0c2c3b56fd976a6976ae0c2515e10eeaa77"
     },
     {
       "path": "contracts/lib/SwapEvents.sol",
       "source": "listed",
-      "nsloc": 153,
-      "gitBlobSha": "eda057ace1932fcf8ecf0c3610025767275122e3",
-      "sha256": "c5f0ee839614ad7d82e948931f815303a0902efa9d2ff1477f738fdbfc83d68f"
+      "nsloc": 156,
+      "gitBlobSha": "878406e662778dd0b2f92312ff52f6b85215b585",
+      "sha256": "9945e57c8ae978bb0ff72002c8d962406a54c12da125556baff9616792d9d42d"
     },
     {
       "path": "contracts/lib/SwapFormulas.sol",
       "source": "listed",
-      "nsloc": 1583,
-      "gitBlobSha": "4bfc6dda1a65affc319e355f441f357d19639678",
-      "sha256": "e8364b702a0fbc052875dfec3df6869461e906eb6a6908dfaf0ce57bdd5fdb21"
+      "nsloc": 1450,
+      "gitBlobSha": "cba33472ed9a0fec380a6cbb2291fcbe76539226",
+      "sha256": "297e644c30cbbed30abb5c0d9929b6cac813e79ef0b720f88244c44d0c952710"
     },
     {
       "path": "contracts/lib/Utils.sol",
       "source": "listed",
-      "nsloc": 1357,
-      "gitBlobSha": "1564934e98a753bde6d7c9908aa876596fe5852f",
-      "sha256": "d56a4f67bfd1baf5a25e6011e01d5595293af61bf7ee0bad09bd3b693792dc53"
+      "nsloc": 1365,
+      "gitBlobSha": "903ff713ad7c0ec5126151e452a88af919054ce0",
+      "sha256": "9cba33b27d3218faad89bff375cc2220f3ae00c1eec3082e3bf2e3f956e23360"
     },
     {
       "path": "contracts/lib/Views.sol",
       "source": "listed",
-      "nsloc": 834,
-      "gitBlobSha": "128f6cd7803154bede6bd83b75e6fc4ad4fb4713",
-      "sha256": "a845381cf4bf7962f52d0b88796cfbf74bba3deff6adad606a20c9744352bfd3"
+      "nsloc": 853,
+      "gitBlobSha": "f24329060ffa70e720f52109250c99e8f420baa8",
+      "sha256": "051144f8f2f50603a52a57a9dff619a328f8312e88e999a4a7cc392433193b70"
     },
     {
       "path": "contracts/lib/VirtualShareLib.sol",
       "source": "listed",
-      "nsloc": 542,
-      "gitBlobSha": "887df9d93270793741d8aea4cb079bde6265a96a",
-      "sha256": "3fc9811ed7cd8741b463828d385bdafdcef7e60724af79674274da9bcb7e4efb"
+      "nsloc": 783,
+      "gitBlobSha": "93e282fbcc471118a9b1922e0110ba9f1b95f221",
+      "sha256": "5a3abc1edf6a0d42e025a80b481cd0cf1ca60aba76005c104d0c2fdc12be6f7a"
     },
     {
       "path": "contracts/oracles/BaseRateAverageIndex/AaveBaseBorrowRateMinimum.sol",
       "source": "listed",
-      "nsloc": 31,
-      "gitBlobSha": "c35b4f438617cf47b6e90906bd759e90777d23c3",
-      "sha256": "cd65c72080808e480e15c8849c8b06d36ca25e4f455fe542495dca66fe710176"
+      "nsloc": 48,
+      "gitBlobSha": "f27563a78e23de4c46722262e0e5ac86669eec38",
+      "sha256": "64f8c8fb0024d68185ec6ba7ea687b12fb68d26d291a1a97c11e291377bf8743"
     },
     {
       "path": "contracts/oracles/BaseRateAverageIndex/IBaseRateMinimum.sol",
@@ -159,58 +159,58 @@
     {
       "path": "contracts/oracles/BaseRateAverageIndex/IndexBaseRateV1.sol",
       "source": "listed",
-      "nsloc": 285,
-      "gitBlobSha": "571c835feda6f422cbad3405eac5a8758cec24e3",
-      "sha256": "e6b3b9961dcc4e4b2c8d795f596439ac69752afb227c1aef8a3cbd332684be11"
+      "nsloc": 288,
+      "gitBlobSha": "35bca898c9d942ae40bb48b126479f966b48b288",
+      "sha256": "226e40da1308608250189b1d46e56e2e5186e20bdd78b27760dd995afdcb6195"
     },
     {
       "path": "contracts/oracles/BaseTimelockedOracle.sol",
       "source": "listed",
-      "nsloc": 692,
-      "gitBlobSha": "783d26dd81a02b45fa66f8df13db52c3fe661f54",
-      "sha256": "5a152802912580c2dcb9ffbe20059ebfc80b106098f8facea5c4da28c4ebbf50"
+      "nsloc": 696,
+      "gitBlobSha": "6a7d648bed814c60fd4256faf394601983fd5f3d",
+      "sha256": "509bcfa0770e6fa07767d423f7eae56acc9324841054bb72631f16e221132210"
     },
     {
       "path": "contracts/oracles/RiskRateOracle.sol",
       "source": "listed",
       "nsloc": 156,
-      "gitBlobSha": "52c47902551352fae3254325170136b840fcd279",
-      "sha256": "c3739bd59eb3252d7fd5d8a7f9b69098034f48dfcb85e519b7b7dc7fdfcfbd41"
+      "gitBlobSha": "d2d6664c614074be01513433ab1a6dd80a1cf910",
+      "sha256": "89fa0f3850c16908804821f1b4274d5b7f6e675c4d697660590dc26ec00cefc3"
     },
     {
-      "path": "contracts/oracles/adapters/ChainlinkAdapter.sol",
+      "path": "contracts/oracles/adapters/ChainlinkAdapterV0.sol",
       "source": "listed",
-      "nsloc": 82,
-      "gitBlobSha": "27d9ef5bcf43588331051698af2f678d10cd7777",
-      "sha256": "579382d8c404f5676c44e75ff09cf165b4bdcc471a6a26e54a1f9f2949c0dc0d"
+      "nsloc": 88,
+      "gitBlobSha": "12aa48a594d9d5c163cf6d056a00964f84b7e31d",
+      "sha256": "2ee1df1a2df3de3a5566e98af5acf24f71ff681fa47f62954573373c157622bc"
     },
     {
       "path": "contracts/oracles/adapters/PythAdapter.sol",
       "source": "listed",
-      "nsloc": 82,
-      "gitBlobSha": "513a50ac2cc6ee59199d445a76a5358ba78f4962",
-      "sha256": "f22f6ddfa711cc8e5777935975a615f8728674779b1e2d8af53086eed5697542"
+      "nsloc": 88,
+      "gitBlobSha": "422d22db8571b571bf89498a3efe4d00066bedae",
+      "sha256": "9062eebf9943a4e2873f3b64f52a13052772a39e3a58368fce45e33023629907"
     },
     {
       "path": "contracts/oracles/cumulativeIndex/AbstractCumulativeIndex.sol",
       "source": "listed",
-      "nsloc": 25,
-      "gitBlobSha": "60f3ddc40d198d26a32544be9906e28672920711",
-      "sha256": "7d75c8a8b1ad96c3c11496193abe360cb18bc86bb5f2d683bc9ce51b7c57b5d9"
+      "nsloc": 23,
+      "gitBlobSha": "e38ce4c782c3388d95f12f12792432a946a49679",
+      "sha256": "cb2fc5a4283925941b5fb5d91b41a5fdd06bfa61b4d90f184ad0cac2a294e8ba"
     },
     {
       "path": "contracts/oracles/cumulativeIndex/CumulativeIndexBorrowAave.sol",
       "source": "listed",
-      "nsloc": 27,
-      "gitBlobSha": "5f969e6be51e4282e206840abe014ae2aae8ecbc",
-      "sha256": "0451034bc849ec21cc906cf0f389ee42170f0179c257ee1724cad5aeb1ac0470"
+      "nsloc": 67,
+      "gitBlobSha": "b4450f1718cb8583032fb0064da7bdb45fa7667a",
+      "sha256": "a0a7ac1672e19ba3206a7a3f674c82229a7b364a9f3ee77a2a268444c43f961d"
     },
     {
       "path": "contracts/oracles/wrappers/BaseUpgradableOracleWrapper.sol",
       "source": "listed",
       "nsloc": 196,
-      "gitBlobSha": "abba3bcdcdb5cc187151d3160c1e1292a1fedd09",
-      "sha256": "458ef8a03137d6711dca75f9add8cc03b853358392df580932cadb8ac2bd8f43"
+      "gitBlobSha": "e5a618c786a7d167b3a7435628d61af14040a0fd",
+      "sha256": "1a270623aab2c81e35e157b36d4b05ed2ab75610f343195bc68602e4b50bb1d6"
     },
     {
       "path": "contracts/oracles/wrappers/UpgradableRateOracle.sol",
@@ -229,27 +229,32 @@
     {
       "path": "contracts/oracles/wrappers/UpgradableTenorRateOracle.sol",
       "source": "listed",
-      "nsloc": 169,
-      "gitBlobSha": "e786c675f090f37d39130bdb00f408d6e616685a",
-      "sha256": "4e7e8180e8e8877d86c487ecfa8240c63ab85a1545a2015653a3b1fb1b5e9a3e"
+      "nsloc": 163,
+      "gitBlobSha": "0f275c39b751d54cb0b875dd0fb6eda8cc0cfea9",
+      "sha256": "1c9933f5b44033e9d3eada3d25f3485b56cf2d3dd31309ef96984319afdedbbb"
     }
   ],
   "testSupportFiles": [
     "test-foundry/AccruedOnlyBaseOracleIndependence.t.sol",
+    "test-foundry/AdapterWithdrawSingleFold.t.sol",
     "test-foundry/AuditorIntro.t.sol",
     "test-foundry/BucketAggregationBias.t.sol",
     "test-foundry/BucketBandTax.t.sol",
     "test-foundry/BucketBaseLegCovariance.t.sol",
     "test-foundry/BucketBounds.t.sol",
     "test-foundry/BucketBoundsAdversarial.t.sol",
+    "test-foundry/BucketBoundsSpreadContainment.t.sol",
     "test-foundry/BucketBoxLifecycle.t.sol",
     "test-foundry/BucketBoxMaintenance.t.sol",
     "test-foundry/BucketCapCouplingPremise.t.sol",
     "test-foundry/BucketCertifiedTighten.t.sol",
+    "test-foundry/BucketClampEnvelope.t.sol",
     "test-foundry/BucketConvexityDirect.t.sol",
     "test-foundry/BucketCornerCap.t.sol",
     "test-foundry/BucketCornerPremise.t.sol",
     "test-foundry/BucketCornerRange.t.sol",
+    "test-foundry/BucketCornerZeroElapsed.t.sol",
+    "test-foundry/BucketFeeGhostBurn.t.sol",
     "test-foundry/BucketFeeLegCovariance.t.sol",
     "test-foundry/BucketFixedLegConvexity.t.sol",
     "test-foundry/BucketHotCopyDifferential.t.sol",
@@ -258,21 +263,21 @@
     "test-foundry/BucketMtmCrossTerm.t.sol",
     "test-foundry/BucketRateBands.t.sol",
     "test-foundry/BucketStraddleKink.t.sol",
+    "test-foundry/BuyRateLimit.t.sol",
     "test-foundry/BuySwapCollateralCap.t.sol",
-    "test-foundry/CalmCertificate.t.sol",
-    "test-foundry/CalmCertificateProbe.t.sol",
     "test-foundry/Cand003BandingReconcile.t.sol",
-    "test-foundry/ChainlinkAdapterRateFloor.t.sol",
     "test-foundry/CompoundAccruedFixedPayment.t.sol",
     "test-foundry/CreateMarketBatchOracleProbe.t.sol",
     "test-foundry/CreateMarketQuoteSemanticsGate.t.sol",
     "test-foundry/CreateMarketSpotDecimalsProbe.t.sol",
     "test-foundry/CreatorFeeShare.t.sol",
+    "test-foundry/CumulativeIndexScaleEnvelope.t.sol",
     "test-foundry/CumulativeNegativeTenorRateGate.t.sol",
     "test-foundry/CumulativeOnlyOracle.t.sol",
     "test-foundry/CumulativeOnlyOracleViews.t.sol",
     "test-foundry/CumulativeOracleTest.t.sol",
     "test-foundry/DbgCapBindTax.t.sol",
+    "test-foundry/DbgCertHalfTimeAxis.t.sol",
     "test-foundry/DbgExitChurnStaleBox.t.sol",
     "test-foundry/DbgHighRateOpenCapTax.t.sol",
     "test-foundry/DbgHighSharePriceReachability.t.sol",
@@ -281,12 +286,15 @@
     "test-foundry/DbgRoundingLeakDenomCalibration.t.sol",
     "test-foundry/DbgStaleBoxBracketTax.t.sol",
     "test-foundry/DbgStaleBoxCertifiedTighten.t.sol",
+    "test-foundry/DirectLpRoundTripBound.t.sol",
     "test-foundry/DustBucketShortCircuit.t.sol",
     "test-foundry/EarlyExitBandConventionRegression.t.sol",
+    "test-foundry/EarlyExitCapUpgradeFork.t.sol",
     "test-foundry/EarlyExitConvexityPhantom.t.sol",
     "test-foundry/EarlyExitCrossTermConvention.t.sol",
     "test-foundry/EarlyExitFeeBackingCap.t.sol",
     "test-foundry/EarlyExitForfeitConvexityLeak.t.sol",
+    "test-foundry/EarlyExitPayoutCap.t.sol",
     "test-foundry/EarlyExitRawQuoteCompounding.t.sol",
     "test-foundry/EarlyExitVesting.t.sol",
     "test-foundry/EpochPointerReset.t.sol",
@@ -316,6 +324,7 @@
     "test-foundry/LpWithdrawTaxRegimes.t.sol",
     "test-foundry/M15GapMeasurement.t.sol",
     "test-foundry/M15Reachability.t.sol",
+    "test-foundry/MainnetUpgradeFork.t.sol",
     "test-foundry/MakePaymentBatchGas.t.sol",
     "test-foundry/MakePaymentIdempotent.t.sol",
     "test-foundry/MarketAdapterCovarianceNavEndToEnd.t.sol",
@@ -336,6 +345,8 @@
     "test-foundry/NetSettlementEvent.t.sol",
     "test-foundry/NettingIndexResidual.t.sol",
     "test-foundry/NettingMarginClosedForm.t.sol",
+    "test-foundry/NettingMarginEpochVariance.t.sol",
+    "test-foundry/OpenBandBurnPrice.t.sol",
     "test-foundry/OperatorAuthorization.t.sol",
     "test-foundry/OracleIndexDrift.t.sol",
     "test-foundry/OwnershipTimelock.t.sol",
@@ -349,15 +360,18 @@
     "test-foundry/ProtocolFeeForego.t.sol",
     "test-foundry/ProtocolFeeTimelock.t.sol",
     "test-foundry/PythAdapterRevert.t.sol",
+    "test-foundry/RateIndexBoundsRegression.t.sol",
     "test-foundry/RateIndexFirstSnapshotEquality.t.sol",
     "test-foundry/RateIndexSnapshot.t.sol",
     "test-foundry/RateIndexVirtualMirrorFuzz.t.sol",
+    "test-foundry/RequireMarketSweep.t.sol",
     "test-foundry/RequiredTenorsForOracle.t.sol",
     "test-foundry/RiskPremiumInvalidErrorCode.t.sol",
     "test-foundry/RiskRateOracleCadenceL05.t.sol",
     "test-foundry/RiskRateOracleCore.t.sol",
     "test-foundry/RiskRateOracleNegativePremium.t.sol",
     "test-foundry/SeasonedUtilFee.t.sol",
+    "test-foundry/SepoliaUpgradeFork.t.sol",
     "test-foundry/SettleOracleStale.t.sol",
     "test-foundry/SettleSwapRateDurationI16.t.sol",
     "test-foundry/SettlementGasBurnFallback.t.sol",
@@ -387,20 +401,31 @@
     "test-foundry/VestArmedBucketCostBound.t.sol",
     "test-foundry/VestBracketReleaseDirection.t.sol",
     "test-foundry/VestConservativeFloorCapPinned.t.sol",
+    "test-foundry/VestLiquidationOwnMark.t.sol",
     "test-foundry/VestMixedMaturityBucket.t.sol",
+    "test-foundry/VestOwnMarkCrossCapped.t.sol",
+    "test-foundry/VestOwnMarkDirectLp.t.sol",
+    "test-foundry/VestPerBucketTenor.t.sol",
     "test-foundry/VestingClaimViews.t.sol",
     "test-foundry/VestingClamp.t.sol",
     "test-foundry/ViewsDashboard.t.sol",
     "test-foundry/WideBucketMintBurnSpread.t.sol",
     "test-foundry/WithdrawBurnFloor.t.sol",
     "test-foundry/WithdrawShareCap.t.sol",
+    "test-foundry/WrapperRingRetarget.t.sol",
     "test-foundry/WrapperSettledEventL15.t.sol",
+    "test-foundry/ZZGateErrorPositiveControl.t.sol",
+    "test-foundry/ZZMixedMaturityDecadeVariants.t.sol",
+    "test-foundry/ZZMixedMaturityDecadeVestingLock.t.sol",
     "test-foundry/ZeroRateAll.t.sol",
     "test-foundry/ZeroReferenceRate.t.sol",
     "test-foundry/base/BaseTest.sol",
     "test-foundry/base/BucketBoundsRef.sol",
+    "test-foundry/base/BucketFuzzBase.sol",
     "test-foundry/base/CoreDeployer.sol",
     "test-foundry/base/HonestLpBookBase.sol",
+    "test-foundry/base/OccupancyBookBase.sol",
+    "test-foundry/base/SpotOracleMocks.sol",
     "test-foundry/base/SwapCoreHarness.sol",
     "test-foundry/base/ViewsParityBase.sol",
     "test-foundry/fuzz/CollateralFuzz.t.sol",
@@ -434,6 +459,7 @@
     "test-foundry/viper/OracleBaseTestSmoke.t.sol",
     "test-foundry/viper/PairedLiquidationCollateralAsymmetryH06.t.sol",
     "test-foundry/viper/ViperBase.sol",
+    "test-foundry/zz_POCs/AaveZeroDebtRollback_Resolved.t.sol",
     "test-foundry/zz_POCs/AccruedMintProjectedExitGainPoC.t.sol",
     "test-foundry/zz_POCs/AuditOccupancyGasCapWithdrawDoS_Resolved.t.sol",
     "test-foundry/zz_POCs/CAND001TemporaryLiquidity_Resolved.t.sol",
@@ -459,26 +485,26 @@
     {
       "path": "ARCHITECTURE.md",
       "note": "Protocol architecture, money-movement flows, and an audit triage map",
-      "gitBlobSha": "a1eece1dbd20fc3d425d828898fc1b55aec67027",
-      "sha256": "f46003e4132da18c6dde8e9e2ca10a0061986aae6a50c4ccc70135dbf0abe923"
+      "gitBlobSha": "2fca14f015f107cc5fcd668577bcd0a6e7cc227c",
+      "sha256": "6f282b9d70a5cffb8567c66e7a069668f9ff27476453b6337c386eb51867ba2e"
     },
     {
       "path": "contracts/CLAUDE.md",
       "note": "Authoritative architecture reference: file map, lifecycle, invariants & gotchas (agent-oriented)",
-      "gitBlobSha": "e65ec3c9902f4985cfc5fe98ba617f51bbc528b3",
-      "sha256": "d066ffa1c49573b35a813da3ab35d3206b2b613ecbccb1f6a490c36bb43c1446"
+      "gitBlobSha": "fde1760127a06d395e7a6529dabba83039b181a5",
+      "sha256": "9e08a70d090441442c64e77a23742ce3d1c58a7b8b9f9d454e187fbd035f3107"
     },
     {
       "path": "ERROR_CODES.md",
       "note": "Full error-code reference (E1xx config … E7xx validation)",
-      "gitBlobSha": "07dd7af15ed7de2555c0e849738c156e63c3de1b",
-      "sha256": "a85b997fdc8de481cb018615cbf9ba6e6e96fd9e6fb8c7cd8d9d3b38b0c9da8c"
+      "gitBlobSha": "ff3274c4ea08c31f70464c8646ed97f440b3f7e3",
+      "sha256": "24309354289f3a659bcba44780628752b5256069d328f26d0a3ba8aa8d1cdb99"
     },
     {
       "path": "SCOPE_ASSUMPTIONS.md",
       "note": "Audit scope assumptions and known-accepted behaviors",
-      "gitBlobSha": "34912d2f7286e9e78cdd58f7a4f0c5ebe91999d6",
-      "sha256": "b6678cd17e70541bcda07ee5b8a4e83c2ef0d048f10c282590a9cc78eff68264"
+      "gitBlobSha": "c3738bdaea6a16f0027faf21b2bb81f80b0d4ccf",
+      "sha256": "f8fff62dd4256dec7ed96520c0bcae34735c6cd96bfb2f68ec2668a76558060b"
     },
     {
       "path": "test-foundry/README.md",

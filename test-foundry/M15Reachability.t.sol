@@ -46,7 +46,7 @@ contract M15Reachability is BaseTest {
             true, 0, 0,        // earlyExit, earlyExitFee, liqIncentive
             NBUCK, INTERVAL,
             address(riskPremiumOracle), address(riskPremiumOracle),
-            false, 1, CUM, address(0), 0, type(uint256).max
+            false, 1, CUM, 0, false, address(0), 0, type(uint256).max
         );
         _supplyCollateral(makeAddr("m15-lp"), id, POOL);
     }

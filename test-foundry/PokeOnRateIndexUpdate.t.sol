@@ -2,6 +2,7 @@
 pragma solidity 0.8.34;
 
 import "forge-std/Test.sol";
+import { IERC165 } from "@openzeppelin/contracts/utils/introspection/IERC165.sol";
 import "./base/BaseTest.sol";
 import "../contracts/lib/RateIndexLib.sol";
 import "../contracts/interfaces/Types.sol";
@@ -10,6 +11,7 @@ import { ICumulativeRateOracle } from "../contracts/interfaces/External.sol";
 import { IPokeable } from "../contracts/interfaces/External.sol";
 import { OraclePokeLib } from "../contracts/lib/OraclePokeLib.sol";
 import { UpgradableTenorRateOracle } from "../contracts/oracles/wrappers/UpgradableTenorRateOracle.sol";
+import { UpgradableRateOracle } from "../contracts/oracles/wrappers/UpgradableRateOracle.sol";
 import { BaseUpgradableOracleWrapper } from "../contracts/oracles/wrappers/BaseUpgradableOracleWrapper.sol";
 import { IndexBaseRateV1, RawIndexBaseRateV1 } from "../contracts/oracles/BaseRateAverageIndex/IndexBaseRateV1.sol";
 import { ISharedRingBaseRate } from "../contracts/interfaces/External.sol";
@@ -35,7 +37,7 @@ contract MockPokeableOracle is MockOracle, IPokeable {
     }
 
     /// @notice Toggles whether `supportsInterface(IPokeable)` returns true. Lets
-    ///         tests exercise the monotonic-cache property of `registerPokeable`.
+    ///         tests exercise the live probe in `OraclePokeLib.poke`.
     function setAdvertisesPokeable(bool v) external {
         advertisesPokeable = v;
     }
@@ -141,6 +143,153 @@ contract MockOOGPokeOracle is MockOracle, IPokeable {
     }
 }
 
+/// @notice Pokeable oracle that IS its own shared base-rate ring, modelled on the deployed
+///         `IndexBaseRateV1` gate: `baseRateRing()` is itself, and `poke()` advances only once
+///         `minSpacingSec` has elapsed since `lastAdvanceTimestamp` (else reverts `TooEarly`).
+contract MockRingPokeableOracle is MockOracle, IPokeable, ISharedRingBaseRate {
+    error TooEarly();
+
+    uint64 public lastAdvanceTimestamp;
+    uint256 public minSpacingSec;
+    uint256 public pokeCount;
+
+    constructor(uint256 spacing) {
+        minSpacingSec = spacing;
+        lastAdvanceTimestamp = uint64(block.timestamp);
+    }
+
+    function setLastAdvanceTimestamp(uint64 v) external {
+        lastAdvanceTimestamp = v;
+    }
+
+    function baseRateRing() external view returns (address) {
+        return address(this);
+    }
+
+    function poke() external {
+        if (block.timestamp < uint256(lastAdvanceTimestamp) + minSpacingSec) revert TooEarly();
+        lastAdvanceTimestamp = uint64(block.timestamp);
+        pokeCount++;
+    }
+
+    function supportsInterface(bytes4 interfaceId) public view override(MockOracle) returns (bool) {
+        return interfaceId == type(IPokeable).interfaceId || interfaceId == type(ISharedRingBaseRate).interfaceId
+            || super.supportsInterface(interfaceId);
+    }
+}
+
+/// @notice Wrapper-shaped forwarder over a `MockRingPokeableOracle`: resolves `baseRateRing()`
+///         to the ring and forwards `poke()` to it — the shape of the deployed
+///         `UpgradableTenorRateOracle` (fixed side) and `RawIndexBaseRateV1` (floating side).
+contract MockRingForwarder is MockOracle, IPokeable, ISharedRingBaseRate {
+    MockRingPokeableOracle public ring;
+
+    constructor(MockRingPokeableOracle _ring) {
+        ring = _ring;
+    }
+
+    function baseRateRing() external view returns (address) {
+        return address(ring);
+    }
+
+    function poke() external {
+        ring.poke();
+    }
+
+    function supportsInterface(bytes4 interfaceId) public view override(MockOracle) returns (bool) {
+        return interfaceId == type(IPokeable).interfaceId || interfaceId == type(ISharedRingBaseRate).interfaceId
+            || super.supportsInterface(interfaceId);
+    }
+}
+
+/// @notice Pokeable oracle whose `baseRateRing()` answers with 16 bytes instead of a 32-byte
+///         word — OraclePokeLib must read that as "unknown" and still attempt the poke.
+contract MockMalformedRingOracle is MockOracle, IPokeable {
+    uint256 public pokeCount;
+
+    function poke() external {
+        pokeCount++;
+    }
+
+    function baseRateRing() external pure returns (address) {
+        assembly {
+            mstore(0x00, not(0))
+            return(0x00, 0x10)
+        }
+    }
+
+    function supportsInterface(bytes4 interfaceId) public view override(MockOracle) returns (bool) {
+        return interfaceId == type(IPokeable).interfaceId || super.supportsInterface(interfaceId);
+    }
+}
+
+/// @notice Pokeable oracle whose `baseRateRing()` is `address(0)` — "no ring", so the poke is
+///         attempted exactly as for a legacy pokeable.
+contract MockZeroRingOracle is MockOracle, IPokeable, ISharedRingBaseRate {
+    uint256 public pokeCount;
+
+    function poke() external {
+        pokeCount++;
+    }
+
+    function baseRateRing() external pure returns (address) {
+        return address(0);
+    }
+
+    function supportsInterface(bytes4 interfaceId) public view override(MockOracle) returns (bool) {
+        return interfaceId == type(IPokeable).interfaceId || super.supportsInterface(interfaceId);
+    }
+}
+
+/// @notice Pokeable oracle whose `baseRateRing()` burns every drop of gas it is given — verifies
+///         the ring probe is gas-bounded and that a griefing probe degrades to "unknown" (poke
+///         still attempted) rather than stalling or starving the caller.
+contract MockRingGrieferOracle is MockOracle, IPokeable {
+    uint256 public pokeCount;
+
+    function poke() external {
+        pokeCount++;
+    }
+
+    function baseRateRing() external pure returns (address) {
+        assembly { for { } 1 { } { } }
+    }
+
+    function supportsInterface(bytes4 interfaceId) public view override(MockOracle) returns (bool) {
+        return interfaceId == type(IPokeable).interfaceId || super.supportsInterface(interfaceId);
+    }
+}
+
+/// @notice Pokeable oracle whose poke() reverts with a chosen payload: the wrapper's exact
+///         `DownstreamNotPokeable()` selector, that selector with a trailing word, or an
+///         unrelated 4-byte custom error — pins that only the exact wrapper no-op keeps the
+///         cooldown and everything else still rolls it back.
+contract MockSelectorRevertOracle is MockOracle, IPokeable {
+    error Other();
+
+    enum Mode { NotPokeable, NotPokeableWithPayload, Other }
+
+    Mode public mode;
+
+    function setMode(Mode m) external {
+        mode = m;
+    }
+
+    function poke() external view {
+        if (mode == Mode.NotPokeable) revert BaseUpgradableOracleWrapper.DownstreamNotPokeable();
+        if (mode == Mode.NotPokeableWithPayload) {
+            bytes memory data =
+                abi.encodeWithSelector(BaseUpgradableOracleWrapper.DownstreamNotPokeable.selector, uint256(1));
+            assembly { revert(add(data, 0x20), mload(data)) }
+        }
+        revert Other();
+    }
+
+    function supportsInterface(bytes4 interfaceId) public view override(MockOracle) returns (bool) {
+        return interfaceId == type(IPokeable).interfaceId || super.supportsInterface(interfaceId);
+    }
+}
+
 /// @notice Thin harness exposing OraclePokeLib's poke bookkeeping for unit testing.
 contract RateIndexPokeHarness {
     using OraclePokeLib for RateIndexLib.RateIndex;
@@ -152,134 +301,159 @@ contract RateIndexPokeHarness {
         minSpacingSec = v;
     }
 
-    function registerPokeable(address oracle) external {
-        rateIndex.registerPokeable(oracle);
-    }
-
     function poke(address oracle) external {
         rateIndex.poke(oracle, minSpacingSec);
     }
 
-    function isPokeable(address oracle) external view returns (bool) {
-        return rateIndex.pokeable[oracle];
+    function supportsPoke(address oracle) external view returns (bool) {
+        return OraclePokeLib.supportsPoke(oracle);
     }
 
     function lastPoke(address oracle) external view returns (uint256) {
         return rateIndex.lastPokes[oracle];
     }
+
+    function ringDue(address oracle) external view returns (bool) {
+        return OraclePokeLib.ringDue(oracle);
+    }
 }
 
 /// @title RateIndexLibPokeTest
-/// @notice Unit tests for RateIndexLib.registerPokeable / poke at the library level.
+/// @notice Unit tests for OraclePokeLib.supportsPoke / poke at the library level.
 contract RateIndexLibPokeTest is Test {
+    /// @dev setUp warps here. Ring tests compute every later warp from this LITERAL, never
+    ///      from `block.timestamp`: the via_ir optimizer treats TIMESTAMP as invariant and
+    ///      may rematerialize `block.timestamp + N` (even through a local) after a `vm.warp`,
+    ///      so relative warps can land on the wrong time.
+    uint256 internal constant T0 = 1000;
+
     RateIndexPokeHarness internal harness;
     MockPokeableOracle internal pokeable;
     MockOracle internal plain;
 
     function setUp() public {
-        vm.warp(1000);
+        vm.warp(T0);
         harness = new RateIndexPokeHarness();
         pokeable = new MockPokeableOracle();
         plain = new MockOracle();
     }
 
-    // ── registration / detection ─────────────────────────────────────
+    // ── detection (live ERC-165 probe) ───────────────────────────────
 
-    function test_registerPokeable_detectsPokeableOracle() public {
-        harness.registerPokeable(address(pokeable));
-        assertTrue(harness.isPokeable(address(pokeable)), "IPokeable oracle should register as pokeable");
+    function test_supportsPoke_detectsPokeableOracle() public view {
+        assertTrue(harness.supportsPoke(address(pokeable)), "IPokeable oracle is pokeable");
     }
 
-    function test_registerPokeable_nonPokeableOracle_false() public {
-        harness.registerPokeable(address(plain));
-        assertFalse(harness.isPokeable(address(plain)), "plain oracle is not pokeable");
+    function test_supportsPoke_nonPokeableOracle_false() public view {
+        assertFalse(harness.supportsPoke(address(plain)), "plain oracle is not pokeable");
     }
 
-    function test_registerPokeable_nonERC165Contract_false() public {
+    function test_supportsPoke_nonERC165Contract_false() public {
         // A contract that does not implement supportsInterface — the probe must
         // catch the revert and treat it as not pokeable.
         TestERC20 notAnOracle = new TestERC20("x", "x", 18);
-        harness.registerPokeable(address(notAnOracle));
-        assertFalse(harness.isPokeable(address(notAnOracle)), "non-ERC165 contract is not pokeable");
+        assertFalse(harness.supportsPoke(address(notAnOracle)), "non-ERC165 contract is not pokeable");
     }
 
-    function test_registerPokeable_zeroAddress_noOp() public {
-        harness.registerPokeable(address(0));
-        assertFalse(harness.isPokeable(address(0)), "address(0) is never pokeable");
+    function test_supportsPoke_zeroAddress_false() public view {
+        assertFalse(harness.supportsPoke(address(0)), "address(0) is never pokeable");
     }
 
-    /// @dev L-18: a wrapper whose downstream is not pokeable must not consume the poke
-    ///      cooldown. wrapper.poke() reverts on the no-op, OraclePokeLib's low-level call
-    ///      sees the failure and rolls back lastPokes, so the window stays open instead of
-    ///      being closed for minSpacing against a real poke.
-    function test_poke_wrapperNonPokeableDownstream_doesNotConsumeCooldown() public {
+    function test_supportsPoke_nonCanonicalBool_treatedAsFalse() public {
+        // Oracle returns 0x7 (a non-canonical bool encoding). Two properties:
+        //   1. The probe must NOT revert (the original `abi.decode(ret, (bool))`
+        //      path would have reverted, propagating the failure to the caller).
+        //   2. ERC-165 specifies only `0` or `1`; non-canonical encodings read
+        //      as `false` (strict, conservative) — only canonical `1` is treated
+        //      as pokeable.
+        MockNonCanonicalBoolOracle oracle = new MockNonCanonicalBoolOracle();
+        assertFalse(harness.supportsPoke(address(oracle)), "non-canonical bool is treated as not pokeable");
+    }
+
+    /// @dev Nothing is cached: an oracle whose advertisement changes is seen as-is the next
+    ///      time its window reopens, in either direction.
+    function test_poke_advertisementChange_seenNextWindow() public {
+        MockPokeableOracle oracle = new MockPokeableOracle();
+        harness.poke(address(oracle));
+        assertEq(oracle.pokeCount(), 1, "advertised: poked");
+
+        oracle.setAdvertisesPokeable(false);
+        vm.warp(T0 + 3600);
+        harness.poke(address(oracle));
+        assertEq(oracle.pokeCount(), 1, "no longer advertised: skipped");
+        assertEq(harness.lastPoke(address(oracle)), T0 + 3600, "skip still consumes the window");
+
+        oracle.setAdvertisesPokeable(true);
+        vm.warp(T0 + 7200);
+        harness.poke(address(oracle));
+        assertEq(oracle.pokeCount(), 2, "advertised again: poked next window");
+    }
+
+    /// @dev A non-pokeable oracle costs one ERC-165 probe per spacing window — never one per
+    ///      call — because the skip stamps `lastPokes` like an attempt would.
+    function test_poke_nonPokeableOracle_probedOncePerWindow() public {
+        bytes memory probe = abi.encodeCall(IERC165.supportsInterface, (type(IPokeable).interfaceId));
+        vm.expectCall(address(plain), probe, 2);
+        vm.expectCall(address(plain), abi.encodeCall(IPokeable.poke, ()), 0);
+
+        harness.poke(address(plain));
+        assertEq(harness.lastPoke(address(plain)), T0, "probe consumes the window");
+        vm.warp(T0 + 1);
+        harness.poke(address(plain));
+        vm.warp(T0 + 3599);
+        harness.poke(address(plain));
+        assertEq(harness.lastPoke(address(plain)), T0, "inside the window: not re-probed");
+        vm.warp(T0 + 3600);
+        harness.poke(address(plain));
+        assertEq(harness.lastPoke(address(plain)), T0 + 3600, "next window: probed once more");
+    }
+
+    /// @dev A passthrough wrapper over a non-pokeable downstream answers the probe with no,
+    ///      so it is never poked; once its downstream is upgraded to a pokeable oracle the
+    ///      hot path picks it up within one window, with no cache to refresh.
+    function test_poke_wrapperNonPokeableDownstream_skippedUntilUpgraded() public {
         MockOracle plainBase = new MockOracle();
         plainBase.setValue(0.05e18);
         UpgradableTenorRateOracle wrapper =
             new UpgradableTenorRateOracle(1 days, Types.RateConvention.Cumulative, address(plainBase), address(this));
 
-        harness.registerPokeable(address(wrapper));
-        assertTrue(harness.isPokeable(address(wrapper)), "wrapper advertises IPokeable");
+        assertFalse(harness.supportsPoke(address(wrapper)), "passthrough: non-pokeable downstream, not advertised");
 
-        // Each no-op poke (downstream not pokeable) must leave the cooldown untouched. Without
-        // the fix the first no-op records lastPokes and the next poke is rate-limited.
-        harness.poke(address(wrapper));
-        assertEq(harness.lastPoke(address(wrapper)), 0, "first no-op poke must not consume the cooldown");
-        vm.warp(block.timestamp + 1);
-        harness.poke(address(wrapper));
-        assertEq(harness.lastPoke(address(wrapper)), 0, "repeated no-op pokes still never consume the cooldown");
+        // Exactly one poke reaches the wrapper over the whole test: the real one at the end.
+        vm.expectCall(address(wrapper), abi.encodeCall(IPokeable.poke, ()), 1);
 
-        // Upgrade to a pokeable downstream; the next poke forwards immediately and records it.
+        harness.poke(address(wrapper));
+        assertEq(harness.lastPoke(address(wrapper)), T0, "probe consumes the window");
+        vm.warp(T0 + 1);
+        harness.poke(address(wrapper));
+        vm.warp(T0 + 3599);
+        harness.poke(address(wrapper));
+        assertEq(harness.lastPoke(address(wrapper)), T0, "inside the window: not re-probed");
+        vm.warp(T0 + 3600);
+        harness.poke(address(wrapper));
+        assertEq(harness.lastPoke(address(wrapper)), T0 + 3600, "next window: probed once more");
+
+        // Queue a pokeable downstream; the probe just before activation still says no.
         MockPokeableOracle pokeBase = new MockPokeableOracle();
         pokeBase.setValue(0.05e18);
         wrapper.queueDownstream(address(pokeBase));
-        vm.warp(block.timestamp + 3 days + 1);
-        wrapper.activateDownstream();
-
+        uint256 activation = T0 + 3600 + 3 days + 1;
+        vm.warp(activation - 10);
         harness.poke(address(wrapper));
-        assertEq(pokeBase.pokeCount(), 1, "upgraded pokeable downstream is poked, not starved");
-        assertEq(harness.lastPoke(address(wrapper)), block.timestamp, "real poke records the cooldown");
-    }
+        assertEq(harness.lastPoke(address(wrapper)), activation - 10, "probed just before activation");
 
-    function test_registerPokeable_monotonic_doesNotDowngrade() public {
-        // First registration: oracle advertises IPokeable → cached true.
-        MockPokeableOracle oracle = new MockPokeableOracle();
-        harness.registerPokeable(address(oracle));
-        assertTrue(harness.isPokeable(address(oracle)), "initially pokeable");
+        // Activated inside that window: the hot path lags by at most the rest of the window.
+        vm.warp(activation);
+        wrapper.activateDownstream();
+        assertTrue(harness.supportsPoke(address(wrapper)), "passthrough: now advertised");
+        harness.poke(address(wrapper));
+        assertEq(pokeBase.pokeCount(), 0, "inside the window: new downstream not yet poked");
 
-        // Oracle's IPokeable advertisement changes to false (e.g. a wrapper
-        // downstream upgrade, or a transient ERC-165 failure). A later
-        // registerPokeable from a different market creation must NOT downgrade
-        // the cached true — the mapping is global per oracle, and downgrading
-        // would disable pokes for all existing markets sharing this oracle.
-        oracle.setAdvertisesPokeable(false);
-        harness.registerPokeable(address(oracle));
-        assertTrue(harness.isPokeable(address(oracle)), "monotonic: stays pokeable after downgrade signal");
-    }
-
-    function test_registerPokeable_upgradesFromFalseToTrue() public {
-        // Initially non-pokeable → cached false.
-        MockPokeableOracle oracle = new MockPokeableOracle();
-        oracle.setAdvertisesPokeable(false);
-        harness.registerPokeable(address(oracle));
-        assertFalse(harness.isPokeable(address(oracle)), "initially not pokeable");
-
-        // Later registration sees pokeable now → upgrades false to true.
-        oracle.setAdvertisesPokeable(true);
-        harness.registerPokeable(address(oracle));
-        assertTrue(harness.isPokeable(address(oracle)), "false -> true allowed");
-    }
-
-    function test_registerPokeable_nonCanonicalBool_treatedAsFalse() public {
-        // Oracle returns 0x7 (a non-canonical bool encoding). Two properties:
-        //   1. The probe must NOT revert (the original `abi.decode(ret, (bool))`
-        //      path would have reverted, propagating the failure to createMarket).
-        //   2. ERC-165 specifies only `0` or `1`; non-canonical encodings register
-        //      as `false` (strict, conservative) — only canonical `1` is treated
-        //      as pokeable.
-        MockNonCanonicalBoolOracle oracle = new MockNonCanonicalBoolOracle();
-        harness.registerPokeable(address(oracle));
-        assertFalse(harness.isPokeable(address(oracle)), "non-canonical bool is treated as not pokeable");
+        // The window elapses and the upgraded downstream is poked, not starved.
+        vm.warp(activation - 10 + 3600);
+        harness.poke(address(wrapper));
+        assertEq(pokeBase.pokeCount(), 1, "next window: upgraded pokeable downstream is poked");
+        assertEq(harness.lastPoke(address(wrapper)), activation - 10 + 3600, "real poke records the cooldown");
     }
 
     function test_poke_failureRollsBackDedup() public {
@@ -288,7 +462,6 @@ contract RateIndexLibPokeTest is Test {
         // pokes get clean retry semantics — next caller in the spacing window
         // can re-attempt.
         MockEmptyRevertOracle base = new MockEmptyRevertOracle();
-        harness.registerPokeable(address(base));
         uint256 lastBefore = harness.lastPoke(address(base));
         harness.poke(address(base));
         assertEq(
@@ -301,13 +474,11 @@ contract RateIndexLibPokeTest is Test {
     // ── poke ─────────────────────────────────────────────────────────
 
     function test_poke_incrementsPokeCount() public {
-        harness.registerPokeable(address(pokeable));
         harness.poke(address(pokeable));
         assertEq(pokeable.pokeCount(), 1, "poke should reach the oracle");
     }
 
     function test_poke_dedupsWithinSameBlock() public {
-        harness.registerPokeable(address(pokeable));
         harness.poke(address(pokeable));
         harness.poke(address(pokeable));
         harness.poke(address(pokeable));
@@ -321,14 +492,15 @@ contract RateIndexLibPokeTest is Test {
     }
 
     function test_poke_nonPokeableOracle_noOp() public {
-        // Never registered — poke must be a silent no-op, not a revert.
+        // Not pokeable — poke must be a silent no-op, not a revert. address(0) is skipped
+        // before any probe or stamp.
         harness.poke(address(plain));
         harness.poke(address(0));
+        assertEq(harness.lastPoke(address(0)), 0, "address(0) is never stamped");
     }
 
     function test_poke_revertingOracle_isSwallowed() public {
         pokeable.setPokeReverts(true);
-        harness.registerPokeable(address(pokeable));
         uint256 lastBefore = harness.lastPoke(address(pokeable));
 
         // A reverting poke must not bubble up...
@@ -338,11 +510,214 @@ contract RateIndexLibPokeTest is Test {
         // ...and the dedup anchor is rolled back so the next caller can retry.
         assertEq(harness.lastPoke(address(pokeable)), lastBefore, "lastPoke rolled back on revert");
     }
+
+    // ── the one revert that keeps the window: exactly `DownstreamNotPokeable()` ──
+    // (the shape of every already-deployed wrapper, which advertises IPokeable unconditionally)
+
+    function test_poke_downstreamNotPokeableRevert_keepsWindow() public {
+        MockSelectorRevertOracle oracle = new MockSelectorRevertOracle();
+
+        // Two attempts over the test: one per window, none in between.
+        vm.expectCall(address(oracle), abi.encodeCall(IPokeable.poke, ()), 2);
+        harness.poke(address(oracle));
+        assertEq(harness.lastPoke(address(oracle)), T0, "no-op revert keeps the cooldown");
+        vm.warp(T0 + 1);
+        harness.poke(address(oracle));
+        vm.warp(T0 + 3599);
+        harness.poke(address(oracle));
+        assertEq(harness.lastPoke(address(oracle)), T0, "inside the window: not re-attempted");
+        vm.warp(T0 + 3600);
+        harness.poke(address(oracle));
+        assertEq(harness.lastPoke(address(oracle)), T0 + 3600, "next window: re-attempted once");
+    }
+
+    function test_poke_otherCustomErrorRevert_stillRollsBack() public {
+        MockSelectorRevertOracle oracle = new MockSelectorRevertOracle();
+        oracle.setMode(MockSelectorRevertOracle.Mode.Other);
+
+        // Any other 4-byte error is a failure: rolled back and retried on the very next call.
+        vm.expectCall(address(oracle), abi.encodeCall(IPokeable.poke, ()), 2);
+        harness.poke(address(oracle));
+        assertEq(harness.lastPoke(address(oracle)), 0, "other custom error rolls the cooldown back");
+        vm.warp(T0 + 1);
+        harness.poke(address(oracle));
+        assertEq(harness.lastPoke(address(oracle)), 0, "retried next call, rolled back again");
+    }
+
+    function test_poke_notPokeableSelectorWithPayload_stillRollsBack() public {
+        MockSelectorRevertOracle oracle = new MockSelectorRevertOracle();
+        oracle.setMode(MockSelectorRevertOracle.Mode.NotPokeableWithPayload);
+
+        // The match is strict on length: the selector with anything after it is not the no-op.
+        harness.poke(address(oracle));
+        assertEq(harness.lastPoke(address(oracle)), 0, "selector plus payload is not the no-op");
+    }
+
+    // ── shared-ring due check (OraclePokeLib.ringDue) ────────────────
+
+    function test_ringProbeSelectors_matchTheDeployedRingAbi() public pure {
+        assertEq(
+            OraclePokeLib.SEL_SUPPORTS_INTERFACE,
+            uint256(uint32(IERC165.supportsInterface.selector)),
+            "supportsInterface(bytes4) selector"
+        );
+        assertEq(OraclePokeLib.SEL_POKE, uint256(uint32(IPokeable.poke.selector)), "poke() selector");
+        assertEq(
+            OraclePokeLib.SEL_POKE,
+            uint256(uint32(type(IPokeable).interfaceId)),
+            "IPokeable interface id == poke() selector"
+        );
+        assertEq(
+            OraclePokeLib.SEL_BASE_RATE_RING,
+            uint256(uint32(ISharedRingBaseRate.baseRateRing.selector)),
+            "baseRateRing() selector"
+        );
+        assertEq(
+            OraclePokeLib.SEL_LAST_ADVANCE_TIMESTAMP,
+            uint256(uint32(bytes4(keccak256("lastAdvanceTimestamp()")))),
+            "lastAdvanceTimestamp() selector"
+        );
+        assertEq(
+            OraclePokeLib.SEL_MIN_SPACING_SEC,
+            uint256(uint32(bytes4(keccak256("minSpacingSec()")))),
+            "minSpacingSec() selector"
+        );
+        assertEq(
+            OraclePokeLib.SEL_DOWNSTREAM_NOT_POKEABLE,
+            uint256(uint32(BaseUpgradableOracleWrapper.DownstreamNotPokeable.selector)),
+            "DownstreamNotPokeable() selector"
+        );
+    }
+
+    function test_poke_ringNotDue_neverCallsPoke() public {
+        MockRingPokeableOracle ring = new MockRingPokeableOracle(12 hours); // advanced "now"
+        assertFalse(harness.ringDue(address(ring)), "ring advanced this block: not due");
+
+        // Inside the ring's spacing the poke would only revert TooEarly: it is never sent,
+        // the capability probe is never asked (the ring gate runs first), and no cooldown is
+        // consumed (a failed attempt would have been rolled back anyway, but now nothing is
+        // paid for).
+        vm.expectCall(address(ring), abi.encodeCall(IPokeable.poke, ()), 0);
+        vm.expectCall(address(ring), abi.encodeCall(IERC165.supportsInterface, (type(IPokeable).interfaceId)), 0);
+        harness.poke(address(ring));
+        vm.warp(T0 + 6 hours);
+        harness.poke(address(ring));
+        assertEq(ring.pokeCount(), 0, "not due: poke() never called");
+        assertEq(harness.lastPoke(address(ring)), 0, "not due: no cooldown consumed");
+    }
+
+    function test_poke_ringDue_pokesAndAdvances() public {
+        MockRingPokeableOracle ring = new MockRingPokeableOracle(12 hours);
+
+        uint256 due = T0 + 12 hours;
+
+        // One second early: still not due (strict ring gate, mirrored exactly).
+        vm.warp(due - 1);
+        assertFalse(harness.ringDue(address(ring)), "one second early: not due");
+        harness.poke(address(ring));
+        assertEq(ring.pokeCount(), 0, "one second early: no poke");
+
+        // Exactly at lastAdvance + minSpacingSec: due, poked, ring advances.
+        vm.warp(due);
+        assertTrue(harness.ringDue(address(ring)), "at the boundary: due");
+        harness.poke(address(ring));
+        assertEq(ring.pokeCount(), 1, "due: poked");
+        assertEq(ring.lastAdvanceTimestamp(), due, "ring advanced");
+        assertEq(harness.lastPoke(address(ring)), due, "cooldown recorded");
+        assertFalse(harness.ringDue(address(ring)), "re-armed one spacing out");
+    }
+
+    function test_poke_sharedRing_keepsBothForwardersAligned() public {
+        // The deployed topology: two pokeable oracle addresses (fixed wrapper, raw twin) over
+        // ONE ring. Before the ring check each kept its own protocol-side timer, so a poke
+        // through one left the other retrying TooEarly on every call until the ring was
+        // next due. Now both consult the ring's clock.
+        harness.setMinSpacingSec(60);
+        MockRingPokeableOracle ring = new MockRingPokeableOracle(12 hours);
+        MockRingForwarder fixedSide = new MockRingForwarder(ring);
+        MockRingForwarder floatingSide = new MockRingForwarder(ring);
+
+        uint256 due = T0 + 12 hours;
+        vm.warp(due);
+        harness.poke(address(fixedSide));
+        assertEq(ring.pokeCount(), 1, "fixed side pokes the ring once due");
+
+        // Floating side, past its own (never-consumed) protocol gate: the ring is not due,
+        // so it neither calls nor consumes anything.
+        vm.warp(due + 60);
+        vm.expectCall(address(ring), abi.encodeCall(IPokeable.poke, ()), 0); // counts from here on
+        harness.poke(address(floatingSide));
+        assertEq(ring.pokeCount(), 1, "floating side: ring not due, no poke");
+        assertEq(harness.lastPoke(address(floatingSide)), 0, "floating side: no cooldown consumed");
+    }
+
+    function test_poke_protocolSpacingStillGatesRingOracle() public {
+        // A ring that is due is still rate-limited by the protocol spacing per oracle address.
+        MockRingPokeableOracle ring = new MockRingPokeableOracle(60);
+
+        vm.warp(T0 + 60);
+        harness.poke(address(ring));
+        assertEq(ring.pokeCount(), 1, "first poke once the ring is due");
+
+        vm.warp(T0 + 120); // ring due again, protocol window (1h) still closed
+        assertTrue(harness.ringDue(address(ring)), "ring is due");
+        harness.poke(address(ring));
+        assertEq(ring.pokeCount(), 1, "protocol spacing floor still applies");
+
+        vm.warp(T0 + 60 + harness.minSpacingSec());
+        harness.poke(address(ring));
+        assertEq(ring.pokeCount(), 2, "poked once the protocol spacing elapses");
+    }
+
+    function test_poke_ringAdvanceInFuture_treatedAsUnknown() public {
+        // Implausible ring data (an advance in the future) is "unknown": the poke is
+        // attempted (proving the fall-through), the ring rejects it, and the cooldown is
+        // rolled back exactly as before the check existed.
+        MockRingPokeableOracle ring = new MockRingPokeableOracle(12 hours);
+        ring.setLastAdvanceTimestamp(uint64(T0 + 1000));
+        assertTrue(harness.ringDue(address(ring)), "implausible ring data reads as unknown = due");
+
+        vm.expectCall(address(ring), abi.encodeCall(IPokeable.poke, ()), 1);
+        harness.poke(address(ring));
+        assertEq(ring.pokeCount(), 0, "ring rejected the attempt");
+        assertEq(harness.lastPoke(address(ring)), 0, "failed attempt rolled back");
+    }
+
+    function test_poke_ringProbeMalformedOrZero_treatedAsUnknown() public {
+        MockMalformedRingOracle malformed = new MockMalformedRingOracle();
+        harness.poke(address(malformed));
+        assertEq(malformed.pokeCount(), 1, "malformed baseRateRing answer -> unknown -> poked");
+
+        MockZeroRingOracle zero = new MockZeroRingOracle();
+        harness.poke(address(zero));
+        assertEq(zero.pokeCount(), 1, "zero ring -> unknown -> poked");
+    }
+
+    function test_poke_ringProbeGriefingIsBounded() public {
+        MockRingGrieferOracle oracle = new MockRingGrieferOracle();
+
+        uint256 gasBefore = gasleft();
+        harness.poke(address(oracle));
+        uint256 gasUsed = gasBefore - gasleft();
+
+        assertEq(oracle.pokeCount(), 1, "griefing ring probe -> unknown -> poke still attempted");
+        assertLt(gasUsed, 3 * OraclePokeLib.RING_PROBE_GAS_LIMIT + 200_000, "ring probe gas is capped");
+    }
+
+    function test_poke_legacyPokeable_noRing_unchanged() public {
+        // MockPokeableOracle advertises no ring: probe reverts → unknown → poked as before.
+        assertTrue(harness.ringDue(address(pokeable)), "no ring -> unknown -> due");
+        harness.poke(address(pokeable));
+        assertEq(pokeable.pokeCount(), 1, "legacy pokeable is poked as before");
+    }
 }
 
 /// @title UpdateMarketRateIndexPokeTest
 /// @notice Integration tests: SwapCore.updateMarketRateIndex pokes pokeable oracles.
-contract UpdateMarketRateIndexPokeTest is BaseTest {
+/// @notice Shared fixture: creates a market pair around an arbitrary (possibly
+///         pokeable / ring-based) fixed base oracle, satisfying the creation
+///         gates (E613/E614/E615).
+abstract contract PokeMarketFixture is BaseTest {
     uint256 internal constant IDX_SETUP_TIME = 1_700_000_000;
     uint256 internal constant TWAR_WINDOW = 12 hours;
 
@@ -400,12 +775,16 @@ contract UpdateMarketRateIndexPokeTest is BaseTest {
             false,
             1,
             convention,
+            0, // buyRateLimitWad
+            false, // capEarlyExitGain
             address(0), // expectedFeeToken
             0, // maxFeeAmount
             type(uint256).max // deadline
         );
     }
+}
 
+contract UpdateMarketRateIndexPokeTest is PokeMarketFixture {
     function test_updateMarketRateIndex_pokesPokeableBaseOracle() public {
         MockPokeableOracle base = new MockPokeableOracle();
         base.setValue(DEFAULT_BASE_RATE);
@@ -664,10 +1043,10 @@ contract UpdateMarketRateIndexPokeTest is BaseTest {
         );
     }
 
-    function test_registerPokeable_supportsInterfaceGasGriefingIsBounded() public {
+    function test_supportsPoke_supportsInterfaceGasGriefingIsBounded() public {
         // Oracle whose supportsInterface burns all available gas. createMarket
-        // (which calls registerPokeable -> ERC-165 probe) must complete in
-        // bounded gas regardless.
+        // (which pokes -> live ERC-165 probe) must complete in bounded gas
+        // regardless.
         MockSupportsInterfaceGriefer base = new MockSupportsInterfaceGriefer();
         base.setValue(DEFAULT_BASE_RATE);
 
@@ -768,19 +1147,17 @@ contract UpdateMarketRateIndexPokeTest is BaseTest {
         UpgradableTenorRateOracle wrapper =
             new UpgradableTenorRateOracle(DEFAULT_SWAP_TERM, Types.RateConvention.Cumulative, address(plainBase), address(this));
 
-        // Wrapper advertises IPokeable unconditionally so the SwapCore cache stays
-        // robust across downstream upgrades. The actual "is the downstream really
-        // pokeable" gate lives in wrapper.poke() itself.
-        assertTrue(wrapper.supportsInterface(type(IPokeable).interfaceId), "wrapper always advertises IPokeable");
+        // Passthrough: the wrapper advertises IPokeable only when its downstream does.
+        assertFalse(wrapper.supportsInterface(type(IPokeable).interfaceId), "wrapper does not advertise IPokeable");
 
-        // wrapper.poke() now REVERTS when the downstream is not pokeable (L-18), so a
-        // best-effort caller rolls back its cooldown bookkeeping instead of recording a
-        // no-op poke that would starve a later pokeable downstream.
+        // A direct poke() still REVERTS rather than reaching an unrelated selector on the
+        // downstream (L-18 guard, kept as the last line of defence).
         vm.expectRevert(BaseUpgradableOracleWrapper.DownstreamNotPokeable.selector);
         wrapper.poke();
 
-        // End-to-end: market creation + updateMarketRateIndex with a non-pokeable downstream
-        // wrapper must still succeed — OraclePokeLib's low-level call swallows the revert.
+        // End-to-end: market creation + updateMarketRateIndex never poke the wrapper at all —
+        // the live probe says no and the slot is skipped.
+        vm.expectCall(address(wrapper), abi.encodeCall(IPokeable.poke, ()), 0);
         (bytes32 fId,) = _createMarket(
             address(referenceRateOracle), address(wrapper), address(riskPremiumOracle), Types.RateConvention.Cumulative
         );
@@ -809,11 +1186,69 @@ contract UpdateMarketRateIndexPokeTest is BaseTest {
         wrapper.activateDownstream();
 
         // updateMarketRateIndex must now poke the upgraded downstream WITHOUT any
-        // explicit cache refresh — the cache stayed pokeable=true through the
-        // upgrade because the wrapper advertises IPokeable unconditionally.
+        // explicit refresh — nothing is cached; the probe is live and the passthrough
+        // wrapper now answers yes.
         vm.roll(block.number + 1);
         swapCore.updateMarketRateIndex(fId);
         assertEq(pokeBase.pokeCount(), 1, "upgraded downstream poked without manual cache refresh");
+    }
+
+    /// @dev The premium slot going forward: a passthrough wrapper over a posted, non-pokeable
+    ///      premium oracle. It answers the probe with no, so the pair pays one probe per
+    ///      spacing window and never a poke.
+    function test_updateMarketRateIndex_premiumWrapperNotPokeable_probedOncePerWindow() public {
+        MockOracle premiumDs = new MockOracle();
+        premiumDs.setValue(DEFAULT_RISK_PREMIUM);
+        UpgradableRateOracle prem = new UpgradableRateOracle(false, address(premiumDs), address(this));
+        MockOracle base = new MockOracle();
+        base.setValue(DEFAULT_BASE_RATE);
+        assertFalse(prem.supportsInterface(type(IPokeable).interfaceId), "passthrough premium wrapper");
+
+        // Exactly two probes reach the wrapper (one at creation, one when the window reopens)
+        // and no poke ever does. Warps are computed from the literal anchor (see `T0`).
+        vm.warp(IDX_SETUP_TIME);
+        vm.expectCall(address(prem), abi.encodeCall(IERC165.supportsInterface, (type(IPokeable).interfaceId)), 2);
+        vm.expectCall(address(prem), abi.encodeCall(IPokeable.poke, ()), 0);
+        (bytes32 fId, bytes32 flId) =
+            _createMarket(address(referenceRateOracle), address(base), address(prem), Types.RateConvention.Cumulative);
+
+        vm.warp(IDX_SETUP_TIME + 1);
+        swapCore.updateMarketRateIndex(fId);
+        swapCore.updateMarketRateIndex(flId);
+        vm.warp(IDX_SETUP_TIME + 3599);
+        swapCore.updateMarketRateIndex(fId);
+        swapCore.updateMarketRateIndex(flId);
+
+        vm.warp(IDX_SETUP_TIME + 3600); // default pokeMinSpacingSec
+        swapCore.updateMarketRateIndex(flId); // reopened window: one attempt, shared by the pair
+        swapCore.updateMarketRateIndex(fId);
+    }
+
+    /// @dev The 32 already-deployed premium wrappers advertise IPokeable unconditionally and
+    ///      revert `DownstreamNotPokeable` over their posted premium oracles. That no-op revert
+    ///      must cost the pair one attempt per spacing window, not one per index update.
+    function test_updateMarketRateIndex_legacyPremiumWrapperNotPokeable_attemptedOncePerWindow() public {
+        MockSelectorRevertOracle prem = new MockSelectorRevertOracle(); // Mode.NotPokeable by default
+        prem.setValue(DEFAULT_RISK_PREMIUM);
+        MockOracle base = new MockOracle();
+        base.setValue(DEFAULT_BASE_RATE);
+
+        // Exactly two attempts reach the wrapper: one at creation, one when the window reopens.
+        vm.warp(IDX_SETUP_TIME);
+        vm.expectCall(address(prem), abi.encodeCall(IPokeable.poke, ()), 2);
+        (bytes32 fId, bytes32 flId) =
+            _createMarket(address(referenceRateOracle), address(base), address(prem), Types.RateConvention.Cumulative);
+
+        vm.warp(IDX_SETUP_TIME + 1);
+        swapCore.updateMarketRateIndex(fId);
+        swapCore.updateMarketRateIndex(flId);
+        vm.warp(IDX_SETUP_TIME + 3599);
+        swapCore.updateMarketRateIndex(fId);
+        swapCore.updateMarketRateIndex(flId);
+
+        vm.warp(IDX_SETUP_TIME + 3600); // default pokeMinSpacingSec
+        swapCore.updateMarketRateIndex(flId); // reopened window: one attempt, shared by the pair
+        swapCore.updateMarketRateIndex(fId);
     }
 
     function test_updateMarketRateIndex_swallowsIndexBaseRateV1TooEarly() public {
@@ -853,5 +1288,197 @@ contract UpdateMarketRateIndexPokeTest is BaseTest {
         // bounded low-level call) and still succeed.
         vm.warp(block.timestamp + 60);
         swapCore.updateMarketRateIndex(fId);
+    }
+
+    // ── shared-ring due check against the real ring / wrapper / raw twin ──
+
+    /// @dev Deploys a 12h-spacing IndexBaseRateV1 ring (seeded so its last advance is the
+    ///      construction time) behind an UpgradableTenorRateOracle, the deployed fixed-side
+    ///      shape. Callers `vm.warp(IDX_SETUP_TIME)` first.
+    function _deployRingBehindWrapper() internal returns (IndexBaseRateV1 idx, UpgradableTenorRateOracle wrapper) {
+        MockCumulativeOnlyOracle src = new MockCumulativeOnlyOracle();
+        src.setProjectionRate(0);
+        src.setCumulativeIndex(1e27);
+        idx = new IndexBaseRateV1(
+            ICumulativeRateOracle(address(src)),
+            IBaseRateMinimum(address(0)),
+            TWAR_WINDOW,
+            TWAR_WINDOW,
+            uint64(IDX_SETUP_TIME - TWAR_WINDOW),
+            uint192(1e27),
+            "IdxBase"
+        );
+        wrapper = new UpgradableTenorRateOracle(
+            DEFAULT_SWAP_TERM, Types.RateConvention.Cumulative, address(idx), address(this)
+        );
+    }
+
+    function test_updateMarketRateIndex_ringNotDue_neverAttemptsPoke() public {
+        vm.warp(IDX_SETUP_TIME);
+        // 60s protocol floor so only the ring's own 12h schedule can hold pokes back.
+        admin.setPokeMinSpacingSec(60);
+        (IndexBaseRateV1 idx, UpgradableTenorRateOracle wrapper) = _deployRingBehindWrapper();
+        MockOracle ref = new MockOracle();
+
+        // The ring advanced at construction, so every poke inside its 12h spacing — market
+        // creation included — would only earn a `TooEarly` revert. None may reach the ring
+        // (through the fixed wrapper) or its raw twin (the floating slot).
+        vm.expectCall(address(idx), abi.encodeCall(IPokeable.poke, ()), 0);
+        (bytes32 fId, bytes32 flId) =
+            _createMarket(address(ref), address(wrapper), address(riskPremiumOracle), Types.RateConvention.Cumulative);
+        for (uint256 i = 1; i <= 11; i++) {
+            vm.warp(IDX_SETUP_TIME + i * 1 hours);
+            swapCore.updateMarketRateIndex(fId);
+            swapCore.updateMarketRateIndex(flId);
+        }
+        assertEq(idx.lastAdvanceTimestamp(), IDX_SETUP_TIME, "ring untouched inside its spacing");
+    }
+
+    function test_updateMarketRateIndex_ringDue_pokesOnceAndKeepsPairAligned() public {
+        vm.warp(IDX_SETUP_TIME);
+        admin.setPokeMinSpacingSec(60);
+        (IndexBaseRateV1 idx, UpgradableTenorRateOracle wrapper) = _deployRingBehindWrapper();
+        MockOracle ref = new MockOracle();
+        (bytes32 fId, bytes32 flId) =
+            _createMarket(address(ref), address(wrapper), address(riskPremiumOracle), Types.RateConvention.Cumulative);
+
+        // Over the whole test the ring is poked exactly twice: once by the fixed side when
+        // first due, once by the floating side when next due. The floating side's update in
+        // between — past its protocol gate, inside the ring's spacing — sends nothing.
+        vm.expectCall(address(idx), abi.encodeCall(IPokeable.poke, ()), 2);
+
+        uint256 firstAdvance = IDX_SETUP_TIME + TWAR_WINDOW; // seeded advance + minSpacingSec
+        vm.warp(firstAdvance);
+        swapCore.updateMarketRateIndex(fId);
+        assertEq(idx.lastAdvanceTimestamp(), firstAdvance, "fixed side advanced the ring once due");
+
+        vm.warp(firstAdvance + 60);
+        swapCore.updateMarketRateIndex(flId);
+        assertEq(idx.lastAdvanceTimestamp(), firstAdvance, "floating side: ring not due, no attempt");
+
+        uint256 secondAdvance = firstAdvance + TWAR_WINDOW;
+        vm.warp(secondAdvance);
+        swapCore.updateMarketRateIndex(flId);
+        assertEq(idx.lastAdvanceTimestamp(), secondAdvance, "floating side advanced the ring when next due");
+    }
+}
+
+/// @title EntryPointPokeTest
+/// @notice The entry paths (buySwap, supplyCollateral, withdrawCollateral,
+///         withdrawCollateralWithValuation, early exit) call the bare
+///         `rateIndex.update`, which never pokes — so each must
+///         poke explicitly via `_pokeMarketOracles`. Without that, organic activity
+///         refreshes the reference index while starving pokeable base oracles
+///         (TWAR rings) of observations, and base-rate freshness silently becomes
+///         keeper-dependent.
+contract EntryPointPokeTest is PokeMarketFixture {
+    MockPokeableOracle internal base;
+    bytes32 internal fId;
+
+    function setUp() public override {
+        super.setUp();
+        base = new MockPokeableOracle();
+        base.setValue(DEFAULT_BASE_RATE);
+        (fId,) = _createMarket(
+            address(referenceRateOracle), address(base), address(riskPremiumOracle), Types.RateConvention.Cumulative
+        );
+    }
+
+    /// @dev Advance past the poke min-spacing window so the next poke isn't deduped.
+    ///      Also advances the block number: withdrawCollateral's 1-block
+    ///      deposit↔withdraw lock (E413) compares block numbers, which vm.warp
+    ///      alone doesn't move.
+    function _openPokeWindow() internal {
+        vm.warp(block.timestamp + admin.pokeMinSpacingSec() + 1);
+        vm.roll(block.number + 1);
+    }
+
+    function test_supplyCollateral_pokesBaseOracle() public {
+        _openPokeWindow();
+        uint256 pokesBefore = base.pokeCount();
+        _supplyCollateral(lp1, fId, 100_000e6);
+        assertEq(base.pokeCount() - pokesBefore, 1, "supplyCollateral pokes the base oracle");
+    }
+
+    function test_buySwap_pokesBaseOracle() public {
+        _supplyCollateral(lp1, fId, 100_000e6);
+        _openPokeWindow();
+        uint256 pokesBefore = base.pokeCount();
+        _buySwap(buyer1, fId, 10_000e6);
+        assertEq(base.pokeCount() - pokesBefore, 1, "buySwap pokes the base oracle");
+    }
+
+    function test_buySwap_pokeRespectsMinSpacing() public {
+        _supplyCollateral(lp1, fId, 100_000e6);
+        _openPokeWindow();
+        _buySwap(buyer1, fId, 10_000e6);
+        uint256 pokesBefore = base.pokeCount();
+        _buySwap(buyer2, fId, 10_000e6);
+        assertEq(base.pokeCount(), pokesBefore, "a second buy inside the spacing window must not poke");
+    }
+
+    function test_withdrawCollateral_activePool_pokesBaseOracle() public {
+        _supplyCollateral(lp1, fId, 100_000e6);
+        _buySwap(buyer1, fId, 10_000e6); // locks pool collateral -> withdrawal prices via oracle
+        _openPokeWindow();
+        uint256 pokesBefore = base.pokeCount();
+        vm.prank(lp1);
+        swapCore.withdrawCollateral(fId, 1_000e6, lp1, lp1, 0, 0);
+        assertEq(base.pokeCount() - pokesBefore, 1, "non-idle withdrawCollateral pokes the base oracle");
+    }
+
+    function test_withdrawCollateral_idlePool_staysOracleFree() public {
+        _supplyCollateral(lp1, fId, 100_000e6);
+        _openPokeWindow();
+        uint256 pokesBefore = base.pokeCount();
+        vm.prank(lp1);
+        swapCore.withdrawCollateral(fId, 1_000e6, lp1, lp1, 0, 0);
+        assertEq(base.pokeCount(), pokesBefore, "idle-pool withdrawal must stay oracle-free (no poke)");
+    }
+
+    /// @dev The vault adapter's entry to the same burn. Both stubs share `SwapCore._withdraw`, so
+    ///      they inherit one refresh — but it sits in the CALLER because `VirtualShareLib.withdraw`
+    ///      cannot reach `updateMarketRateIndex`, and that obligation is documented rather than
+    ///      enforced. Pin it on this entry too, so a future caller cannot drop it silently.
+    function test_withdrawCollateralWithValuation_activePool_pokesBaseOracle() public {
+        _supplyCollateral(lp1, fId, 100_000e6);
+        _buySwap(buyer1, fId, 10_000e6); // locks pool collateral -> withdrawal prices via oracle
+        _openPokeWindow();
+        uint256 pokesBefore = base.pokeCount();
+        vm.prank(lp1);
+        swapCore.withdrawCollateralWithValuation(fId, 1_000e6, 0, 0, false, 0);
+        assertEq(
+            base.pokeCount() - pokesBefore, 1, "non-idle withdrawCollateralWithValuation pokes the base oracle"
+        );
+    }
+
+    function test_withdrawCollateralWithValuation_idlePool_staysOracleFree() public {
+        _supplyCollateral(lp1, fId, 100_000e6);
+        _openPokeWindow();
+        uint256 pokesBefore = base.pokeCount();
+        vm.prank(lp1);
+        swapCore.withdrawCollateralWithValuation(fId, 1_000e6, 0, 0, false, 0);
+        assertEq(base.pokeCount(), pokesBefore, "idle-pool valued withdrawal must stay oracle-free (no poke)");
+    }
+
+    function test_exitSwapEarly_pokesBaseOracle() public {
+        _supplyCollateral(lp1, fId, 100_000e6);
+        bytes32 swapId = _buySwap(buyer1, fId, 10_000e6);
+        _openPokeWindow(); // also moves past entryTimestamp (E506)
+        uint256 pokesBefore = base.pokeCount();
+        Types.ExitRequest[] memory reqs = new Types.ExitRequest[](1);
+        reqs[0] = Types.ExitRequest({ swapId: swapId, minExitAmount: 0 });
+        vm.prank(buyer1);
+        swapCore.exitSwapEarly(reqs, buyer1);
+        assertEq(base.pokeCount() - pokesBefore, 1, "early exit pokes the base oracle");
+    }
+
+    function test_getFreshSwapNetAmount_pokesBaseOracle() public {
+        _supplyCollateral(lp1, fId, 100_000e6);
+        bytes32 swapId = _buySwap(buyer1, fId, 10_000e6);
+        _openPokeWindow();
+        uint256 pokesBefore = base.pokeCount();
+        swapCore.getFreshSwapNetAmount(swapId);
+        assertEq(base.pokeCount() - pokesBefore, 1, "getFreshSwapNetAmount pokes the base oracle");
     }
 }

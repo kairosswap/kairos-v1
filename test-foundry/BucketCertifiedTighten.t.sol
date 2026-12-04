@@ -53,7 +53,7 @@ contract BucketCertifiedTighten is BaseTest {
         (mkt, ) = swapCore.createMarket(
             address(refO), address(baseO), address(floatBaseO), address(token),
             lev, TERM, utilSlope, 0.9e18, maxKinkFee, true, DEFAULT_EARLY_EXIT_FEE, 0.02e18, NB, BI,
-            address(rpO), address(rpO), false, 1, conv, address(0), 0, type(uint256).max
+            address(rpO), address(rpO), false, 1, conv, 0, false, address(0), 0, type(uint256).max
         );
         _supplyCollateral(lp1, mkt, 5_000_000e6);
         _supplyCollateral(lp2, mkt, 5_000_000e6);
@@ -217,6 +217,64 @@ contract BucketCertifiedTighten is BaseTest {
         _advanceTime(TERM - 1 days - 60 days);
         swapCore.updateMarketRateIndex(mkt);
         return _exitBps(mkt);
+    }
+
+    // ── Epoch-anchored entry-time axis ───────────────────────────────────────
+
+    /// The entry-time axis certifies from raw second moments. At a production timestamp the split
+    /// E[t²] − ⌊t̄⌋² form fabricates ~1e9 s² of variance (a ~12 h half-width × √ratio), so a departed
+    /// member's stale time corner survived certification by more than a day; the fused form
+    /// certifies it down to the survivors' true spread. Two survivors (6.1% / 7.9%, the latter
+    /// cap-binding so the bucket brackets) 73 minutes apart with non-round notionals — a fractional
+    /// weighted mean is what arms the split form's floor — plus a 6.5% member entering 5 days later
+    /// (inside the survivors' rate box, so only the time axis goes stale) and early-exiting at day
+    /// 60. Pins: the survivors' maxEntryTime lands within the outward-rounded σ·√ratio of the true
+    /// latest entry (not the split form's ~28 h), and the burn spread equals the never-had-the-ghost
+    /// baseline.
+    function test_epochAnchor_departedTimeCornerCertifiedAway() public {
+        uint256 base = (1_788_183_949 / uint256(BI)) * BI; // entry-window aligned, epoch-scale
+        uint256 hiDt = 1 hours + 13 minutes + 7 seconds;
+        uint256 clean = vm.snapshotState();
+
+        vm.warp(base);
+        bytes32 mkt = _freshMarket(4e18);
+        baseO.setValue(0.061e18);
+        floatBaseO.setValue(0.061e18);
+        swapCore.updateMarketRateIndex(mkt);
+        _buySwap(buyer1, mkt, 1_000_000e6);
+        vm.warp(base + hiDt);
+        _buyAt(mkt, buyer3, 0.079e18, 1_234_567e6);
+        vm.warp(base + 5 days);
+        bytes32 ghost = _buyAt(mkt, buyer2, 0.065e18, 1_000_000e6);
+        refO.setValue(0.05e18);
+        vm.warp(base + 60 days);
+        swapCore.updateMarketRateIndex(mkt);
+        baseO.setValue(0.065e18);
+        _exit(ghost, buyer2);
+        vm.warp(base + TERM - 1 days);
+        swapCore.updateMarketRateIndex(mkt);
+        uint256 staleBps = _exitBps(mkt);
+        Types.Bucket memory b = _bucketAt(
+            mkt,
+            Utils.getBucketId(base, 0.061e18, BI, NB, Types.RateConvention.Cumulative)
+        );
+        assertEq(b.memberCount, 2, "two survivors expected");
+        assertGe(uint256(b.maxEntryTime), base + hiDt, "certified box excluded the latest survivor");
+        assertLe(uint256(b.maxEntryTime), base + hiDt + 1 hours, "departed time corner survived certification");
+
+        vm.revertToState(clean);
+        vm.warp(base);
+        bytes32 fresh = _freshMarket(4e18);
+        baseO.setValue(0.061e18);
+        floatBaseO.setValue(0.061e18);
+        swapCore.updateMarketRateIndex(fresh);
+        _buySwap(buyer1, fresh, 1_000_000e6);
+        vm.warp(base + hiDt);
+        _buyAt(fresh, buyer3, 0.079e18, 1_234_567e6);
+        refO.setValue(0.05e18);
+        vm.warp(base + TERM - 1 days);
+        swapCore.updateMarketRateIndex(fresh);
+        assertApproxEqAbs(staleBps, _exitBps(fresh), 1, "departed time corner still taxes the survivors");
     }
 
     // ── The actual liquidation path (the headline scenario) ──────────────────
@@ -800,7 +858,7 @@ contract CertHalfSurvivorMinProperty is Test {
             if (x < minX) minX = x;
         }
         uint256 mu = n / k;
-        uint256 half = PoolInternalsLib._certHalf(sumSq, mu, k, 0, 1, Math.sqrt(k - 1, Math.Rounding.Ceil));
+        uint256 half = PoolInternalsLib._certHalf(sumSq, mu, k, 0, 1, k - 1, 1);
         uint256 samMin = mu > half ? mu - half : 0;
         assertLe(samMin, minX, "survivor-min bound exceeded the true minimum");
     }
@@ -811,7 +869,7 @@ contract CertHalfSurvivorMinProperty is Test {
     function testFuzz_certHalf_uniformCohortCollapsesExact(uint256 kSeed, uint256 vSeed) public pure {
         uint256 k = bound(kSeed, 2, 1000);
         uint256 v = bound(vSeed, 1, 1e33);
-        uint256 half = PoolInternalsLib._certHalf(k * v * v, v, k, 0, 1, Math.sqrt(k - 1, Math.Rounding.Ceil));
+        uint256 half = PoolInternalsLib._certHalf(k * v * v, v, k, 0, 1, k - 1, 1);
         assertEq(half, 0, "zero-variance cohort must collapse to the mean");
     }
 }
@@ -819,8 +877,8 @@ contract CertHalfSurvivorMinProperty is Test {
 /// @notice Unit-level containment property for _certHalf's WEIGHTED instantiations — the shape the
 ///         fee (scale = WAD), lpRate (scale = WAD) and entryIndex (scale = INITIAL_INDEX) axes
 ///         consume: wSecond = Σ mulDiv(nᵢ, xᵢ², scale) (per-term floored, covered by the
-///         +memberCount pad), μ = ⌊Σnᵢxᵢ / N⌋ from the exact linear moments, sqrtRatio =
-///         ceilSqrt(⌈(N−nₘᵢₙ)/nₘᵢₙ⌉). Over ARBITRARY cohorts — not just staged-reachable states —
+///         +memberCount pad), μ = ⌊Σnᵢxᵢ / N⌋ from the exact linear moments, ratio =
+///         (N−nₘᵢₙ)/nₘᵢₙ under the single root. Over ARBITRARY cohorts — not just staged-reachable states —
 ///         [μ − half, μ + half] must contain every member value on BOTH sides. Uses the true
 ///         minimum notional as nₘᵢₙ (the tightest ratio any caller may legitimately derive, so the
 ///         hardest case; real callers only ever use a smaller nₘᵢₙ → wider envelope). Unsigned
@@ -863,11 +921,165 @@ contract CertHalfWeightedProperty is Test {
             if (x > maxX) maxX = x;
         }
         uint256 mu = linear / n;
-        uint256 sqrtRatio = Math.sqrt(Math.ceilDiv(n - nMin, nMin), Math.Rounding.Ceil);
-        uint256 half = PoolInternalsLib._certHalf(wSecond, mu, n, k, scale, sqrtRatio);
+        uint256 half = PoolInternalsLib._certHalf(wSecond, mu, n, k, scale, n - nMin, nMin);
         uint256 lo = mu > half ? mu - half : 0;
         assertLe(lo, minX, "weighted lo bound excluded the true minimum");
         assertGe(mu + half, maxX, "weighted hi bound excluded the true maximum");
+    }
+
+    /// Two members: the weighted Samuelson bound is attained by the lighter one, so the certified
+    /// edge on its side must land on its value up to rounding — whichever side it sits. The slack
+    /// is the variance overstatement (floored μ: ≤ 2μ+1; memberCount pad + ceil scale-back:
+    /// ≤ ⌈4·WAD/N⌉+1) times the ratio, under the root, plus the two ceilings.
+    function testFuzz_certHalf_twoMembers_lighterSideExact(
+        uint256 nSeed, uint256 mSeed, uint256 xSeed, uint256 ySeed
+    ) public pure {
+        uint256 nL = bound(nSeed, 1e6, 1e21);
+        uint256 nH = nL * bound(mSeed, 2, 1e6);
+        uint256 xL = bound(xSeed, 0, 1e18);
+        uint256 xH = bound(ySeed, 0, 1e18);
+        uint256 n = nL + nH;
+        uint256 wSecond = Math.mulDiv(nL, xL * xL, WAD) + Math.mulDiv(nH, xH * xH, WAD);
+        uint256 mu = (nL * xL + nH * xH) / n;
+        uint256 half = PoolInternalsLib._certHalf(wSecond, mu, n, 2, WAD, nH, nL);
+        uint256 slack = Math.sqrt((2 * mu + 3 + Math.ceilDiv(4 * WAD, n)) * Math.ceilDiv(nH, nL), Math.Rounding.Ceil) + 3;
+        if (xL <= xH) {
+            uint256 lo = mu > half ? mu - half : 0;
+            assertLe(lo, xL, "lo excluded the lighter member");
+            assertLe(xL - lo, slack, "lo overshoots the lighter member beyond rounding");
+        } else {
+            assertGe(mu + half, xL, "hi excluded the lighter member");
+            assertLe(mu + half - xL, slack, "hi overshoots the lighter member beyond rounding");
+        }
+    }
+
+    /// 30M at 1.0069% beside 300M at 5.083%: the single root certifies the lighter member's fee
+    /// as the floor. Positive control: two separately ceiled roots, ceilSqrt(var)·ceilSqrt(10),
+    /// put it at ~0.025% — a quarter wider, since ceilSqrt(10) = 4.
+    function test_certHalf_unequalPair_singleRootRecoversFloor() public pure {
+        uint256 nS = 30_000_000e6;
+        uint256 nL = 300_000_000e6;
+        uint256 fS = 1.0069e16;
+        uint256 fL = 5.083e16;
+        uint256 n = nS + nL;
+        uint256 wSecond = Math.mulDiv(nS, fS * fS, WAD) + Math.mulDiv(nL, fL * fL, WAD);
+        uint256 mu = (nS * fS + nL * fL) / n;
+        uint256 half = PoolInternalsLib._certHalf(wSecond, mu, n, 2, WAD, nL, nS);
+        assertLe(mu - half, fS, "floor excluded the survivor");
+        assertApproxEqAbs(mu - half, fS, 1e6, "single root lands on the survivor's fee");
+
+        uint256 varUp = Math.mulDiv(wSecond + 2, WAD, n, Math.Rounding.Ceil) - mu * mu;
+        uint256 split = Math.sqrt(varUp, Math.Rounding.Ceil) * Math.sqrt(Math.ceilDiv(nL, nS), Math.Rounding.Ceil);
+        assertLt(mu - split, 0.0003e18, "split form floor sits near zero (positive control)");
+    }
+}
+
+/// @notice Unit-level properties of PoolInternalsLib._certHalfRaw — the entry-time axis's fused
+///         half-width from RAW moments (wFirst = Σnᵢxᵢ, wSecond = Σnᵢxᵢ²). Containment on both
+///         sides over arbitrary weighted cohorts (dust-beside-whale notionals, 40-bit values),
+///         EXACT translation invariance (the reason the axis left _certHalf: the split form's ⌊μ⌋²
+///         floor loss scales with μ), zero-variance collapse, and a production-cohort positive
+///         control on the split form's phantom.
+contract CertHalfRawProperty is Test {
+    /// k members, values in [shift, shift + 2^40), notionals 1 wei to 1e30 (log-uniform).
+    function _cohort(
+        uint256 kSeed,
+        uint256 xSeed,
+        uint256 nSeed,
+        uint256 shift
+    )
+        internal
+        pure
+        returns (uint256 wSecond, uint256 wFirst, uint256 n, uint256 nMin, uint256 minX, uint256 maxX)
+    {
+        uint256 k = bound(kSeed, 2, 40);
+        nMin = type(uint256).max;
+        minX = type(uint256).max;
+        for (uint256 i = 0; i < k; i++) {
+            uint256 x = bound(uint256(keccak256(abi.encode(xSeed, i))), 0, (1 << 40) - 1) + shift;
+            uint256 ni = bound(
+                uint256(keccak256(abi.encode(nSeed, i))),
+                1,
+                10 ** (uint256(keccak256(abi.encode(nSeed, xSeed, i))) % 31)
+            );
+            wSecond += ni * x * x;
+            wFirst += ni * x;
+            n += ni;
+            if (ni < nMin) nMin = ni;
+            if (x < minX) minX = x;
+            if (x > maxX) maxX = x;
+        }
+    }
+
+    function testFuzz_certHalfRaw_containsBothBounds(uint256 kSeed, uint256 xSeed, uint256 nSeed) public pure {
+        (uint256 wSecond, uint256 wFirst, uint256 n, uint256 nMin, uint256 minX, uint256 maxX) = _cohort(
+            kSeed,
+            xSeed,
+            nSeed,
+            0
+        );
+        uint256 mu = wFirst / n;
+        uint256 half = PoolInternalsLib._certHalfRaw(wSecond, wFirst, n, n - nMin, nMin);
+        assertLe(mu > half ? mu - half : 0, minX, "raw lo bound excluded the true minimum");
+        assertGe(mu + half, maxX, "raw hi bound excluded the true maximum");
+    }
+
+    /// Shifting every value by one constant leaves the half-width bit-identical: the shift adds
+    /// only integer terms inside the fused form's single floor.
+    function testFuzz_certHalfRaw_translationInvariant(
+        uint256 kSeed,
+        uint256 xSeed,
+        uint256 nSeed,
+        uint256 shiftSeed
+    ) public pure {
+        uint256 shift = bound(shiftSeed, 1, 1 << 40);
+        (uint256 s0, uint256 f0, uint256 n, uint256 nMin, , ) = _cohort(kSeed, xSeed, nSeed, 0);
+        (uint256 s1, uint256 f1, , , , ) = _cohort(kSeed, xSeed, nSeed, shift);
+        assertEq(
+            PoolInternalsLib._certHalfRaw(s1, f1, n, n - nMin, nMin),
+            PoolInternalsLib._certHalfRaw(s0, f0, n, n - nMin, nMin),
+            "half-width moved with the anchor"
+        );
+    }
+
+    function testFuzz_certHalfRaw_uniformCohortCollapsesExact(uint256 kSeed, uint256 vSeed, uint256 nSeed) public pure {
+        uint256 k = bound(kSeed, 2, 1000);
+        uint256 v = bound(vSeed, 0, 1 << 40);
+        uint256 n;
+        uint256 wFirst;
+        uint256 wSecond;
+        for (uint256 i = 0; i < k; i++) {
+            uint256 ni = bound(uint256(keccak256(abi.encode(nSeed, i))), 1, 1e30);
+            n += ni;
+            wFirst += ni * v;
+            wSecond += ni * v * v;
+        }
+        uint256 half = PoolInternalsLib._certHalfRaw(wSecond, wFirst, n, k - 1, 1);
+        assertEq(half, 0, "zero-variance cohort must collapse to the mean");
+    }
+
+    /// Production cohort (the live kUSD 1d bucket: six members spanning 22 minutes at their real
+    /// entry timestamps). The split form certifies a half-width two orders of magnitude wider than
+    /// the fused one — wider than the bucket's whole 4 h entry window, so it could never tighten.
+    function test_certHalfRaw_liveCohort_splitFormPhantom() public pure {
+        uint256[6] memory n = [uint256(192_360_810e6), 77_819_219e6, 236_571_396e6, 118_285e6, 447_072_700e6, 55_634_401e6];
+        uint256[6] memory dt = [uint256(0), 236, 570, 596, 638, 1348];
+        uint256 N;
+        uint256 wFirst;
+        uint256 wSecond;
+        uint256 nMin = type(uint256).max;
+        for (uint256 i = 0; i < 6; i++) {
+            uint256 t = 1_788_183_949 + dt[i];
+            N += n[i];
+            wFirst += n[i] * t;
+            wSecond += n[i] * t * t;
+            if (n[i] < nMin) nMin = n[i];
+        }
+        uint256 sr = Math.sqrt(Math.ceilDiv(N - nMin, nMin), Math.Rounding.Ceil);
+        uint256 split = PoolInternalsLib._certHalf(wSecond, wFirst / N, N, 6, 1, N - nMin, nMin);
+        uint256 fused = PoolInternalsLib._certHalfRaw(wSecond, wFirst, N, N - nMin, nMin);
+        assertLe(fused, 1348 * sr, "fused half must sit at the true-spread scale");
+        assertGt(split, 100 * fused, "split form should carry the epoch phantom (positive control)");
     }
 }
 

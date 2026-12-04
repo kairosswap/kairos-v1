@@ -302,6 +302,62 @@ contract BucketBoundsBitwuzlaHalmos is BucketBoundsProofBase {
         p.capPoolMin = q.capPoolMin;
         p.capPoolMax = q.capPoolMax;
     }
+
+    // ── CLAMP ENVELOPE ─────────────────────────────────────────────────────────────────────────
+    // clampEnvelope bounds Σ clamp(vᵢ, −backingᵢ, colᵢ) by [min(pnlLo, capBuyerMin),
+    // max(pnlHi, −capPoolMin)]. Its premise is PER UNIT: the box-min caps are notional × the smallest
+    // per-unit cap, so capBuyerMin = n·cbu with colᵢ ≥ Nᵢ·cbu, and capPoolMin = n·bpu with
+    // backingᵢ ≥ Nᵢ·bpu (BucketBoundsLib._boxMinCaps: "every real member's own cap is ≥ these").
+    // Proven at the fair mark; the accrued mark's reward slice only lowers `lower`
+    // (check_clampEnvelope_liqExtOnlyLowersLower in the z3 leg).
+
+    struct EnvInp {
+        int256 uLo;
+        int256 uHi;
+        int256 v0;
+        int256 v1;
+        uint256 col0;
+        uint256 col1;
+        uint256 back0;
+        uint256 back1;
+        int256 cbu; // per-unit box-min buyer cap
+        int256 bpu; // per-unit box-min pool backing
+    }
+
+    function check_clampEnvelope_containsClampedSum_fair(EnvInp memory p) external pure {
+        vm.assume(p.uLo >= -U_MAG && p.uLo <= U_MAG);
+        vm.assume(p.uHi >= -U_MAG && p.uHi <= U_MAG);
+        vm.assume(p.uLo <= p.uHi);
+        vm.assume(p.cbu >= 0 && p.cbu <= U_MAG);
+        vm.assume(p.bpu >= 0 && p.bpu <= U_MAG);
+        vm.assume(p.col0 <= CAP_MAX && p.col1 <= CAP_MAX);
+        vm.assume(p.back0 <= CAP_MAX && p.back1 <= CAP_MAX);
+
+        int256 pnlLo;
+        int256 pnlHi;
+        int256 capB;
+        int256 capP;
+        unchecked {
+            // Built additively (N0 = 2, N1 = 3), as in _setup2.
+            vm.assume(p.v0 >= p.uLo + p.uLo && p.v0 <= p.uHi + p.uHi);
+            vm.assume(p.v1 >= p.uLo + p.uLo + p.uLo && p.v1 <= p.uHi + p.uHi + p.uHi);
+            vm.assume(int256(p.col0) >= p.cbu + p.cbu && int256(p.col1) >= p.cbu + p.cbu + p.cbu);
+            vm.assume(int256(p.back0) >= p.bpu + p.bpu && int256(p.back1) >= p.bpu + p.bpu + p.bpu);
+            pnlLo = (p.uLo + p.uLo) + (p.uLo + p.uLo + p.uLo);
+            pnlHi = (p.uHi + p.uHi) + (p.uHi + p.uHi + p.uHi);
+            capB = (p.cbu + p.cbu) + (p.cbu + p.cbu + p.cbu);
+            capP = (p.bpu + p.bpu) + (p.bpu + p.bpu + p.bpu);
+        }
+        int256 trueSum = _clamp(p.v0, p.back0, p.col0) + _clamp(p.v1, p.back1, p.col1);
+
+        (int256 lower, int256 upper) = BucketBoundsLib.clampEnvelope(
+            pnlLo, pnlHi, uint256(capB), uint256(capP), uint256(capP), 2, 0, false, p.col0 + p.col1,
+            p.back0 + p.back1
+        );
+
+        assert(lower <= trueSum);
+        assert(trueSum <= upper);
+    }
 }
 
 /// @notice The z3 (default-backend) leg — the structural lemmas, including the mulDiv-carrying
@@ -379,6 +435,35 @@ contract BucketBoundsHalmos is BucketBoundsProofBase {
 
         assert(upAcc == upFair); // the slice never moves the mint side
         assert(loAcc <= loFair); // the slice only lowers the burn side (largest at liqInc = WAD)
+    }
+
+    /// @notice The clamp envelope's accrued mark only lowers `lower` against its fair mark and leaves
+    ///         `upper` unchanged, at the maximum incentive, so the fair containment proof
+    ///         (check_clampEnvelope_containsClampedSum_fair) covers the accrued mark.
+    function check_clampEnvelope_liqExtOnlyLowersLower(
+        int256 pnlLo,
+        int256 pnlHi,
+        uint256 capBuyerMin,
+        uint256 capPoolMin,
+        uint256 capPoolMax,
+        uint256 totalCol,
+        uint256 totalBacking
+    ) external pure {
+        vm.assume(pnlLo <= pnlHi);
+        vm.assume(pnlLo >= -2 * int256(CAP_MAX) && pnlHi <= 2 * int256(CAP_MAX));
+        vm.assume(capBuyerMin <= CAP_MAX && capPoolMin <= CAP_MAX);
+        vm.assume(capPoolMax >= capPoolMin && capPoolMax <= CAP_MAX);
+        vm.assume(totalCol <= 2 * CAP_MAX && totalBacking <= 2 * CAP_MAX);
+
+        (int256 loFair, int256 upFair) = BucketBoundsLib.clampEnvelope(
+            pnlLo, pnlHi, capBuyerMin, capPoolMin, capPoolMax, 2, 0, false, totalCol, totalBacking
+        );
+        (int256 loAcc, int256 upAcc) = BucketBoundsLib.clampEnvelope(
+            pnlLo, pnlHi, capBuyerMin, capPoolMin, capPoolMax, 2, WAD, true, totalCol, totalBacking
+        );
+
+        assert(upAcc == upFair);
+        assert(loAcc <= loFair);
     }
 
     /// @notice Interval well-formedness: lower ≤ upper for EVERY input — the bucket can never price a

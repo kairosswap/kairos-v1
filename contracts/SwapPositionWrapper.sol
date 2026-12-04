@@ -242,7 +242,8 @@ contract SwapPositionWrapper is ERC721, ReentrancyGuard, ISwapPositionWrapper {
         // and redeemable stays 0 — but the rest of redeem() would still delete the mappings and
         // burn the NFT, permanently stranding the payout the wrapper is about to receive. The
         // burn and crediting must stay atomic with a finalized payout, so refuse to redeem until
-        // SwapCore releases its guard.
+        // SwapCore releases its guard. Callback-capable swap tokens are documented unsupported
+        // (SCOPE_ASSUMPTIONS.md §ERC20 Swap Tokens); the guard is retained as defense-in-depth.
         if (swapCore.isLocked()) revert CoreLocked();
 
         // Verify swap is settled
@@ -307,7 +308,8 @@ contract SwapPositionWrapper is ERC721, ReentrancyGuard, ISwapPositionWrapper {
         // Defer crediting while a SwapCore call is in flight (e.g. a callback-capable settlement
         // token reentering during the buyer transfer). Mid-settlement, settlementPayouts/escrow
         // are not yet final, so recording a payout here could lock the NFT or double-count. The
-        // credit completes on the next (unlocked) settle()/redeem() call.
+        // credit completes on the next (unlocked) settle()/redeem() call. Same defense-in-depth
+        // rationale as redeem().
         if (swapCore.isLocked()) return;
 
         uint256 payout = swapCore.settlementPayouts(swapId);

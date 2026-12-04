@@ -149,6 +149,12 @@ abstract contract BaseTimelockedOracle is Ownable2Step, EIP712, ERC165, ITenorRa
     ///         fresher corrective posts while its stored observation expires.
     uint256 public lastObservedAt;
 
+    /// @notice Highest `observedAt` ever accepted. Unlike `lastObservedAt` and the stored
+    ///         `updatedAt`s, no reset clears it, so a signed report can never land twice or
+    ///         after a newer one, including straight after a forced bounds activation or a
+    ///         tenor bucket change.
+    uint256 public highestObservedAt;
+
     /// @notice Set of authorized signers
     EnumerableSet.AddressSet internal _signers;
 
@@ -227,6 +233,7 @@ abstract contract BaseTimelockedOracle is Ownable2Step, EIP712, ERC165, ITenorRa
     error RateExceedsBounds(uint256 tenorSeconds, int256 rate);
     error RateChangeTooLarge(uint256 tenorSeconds, int256 oldRate, int256 newRate, uint256 delta);
     error ObservationNotNewer(uint256 tenorSeconds, uint256 observedAt, uint256 prevObservedAt);
+    error ObservationNotAfterHighest(uint256 observedAt, uint256 highestObservedAt);
     error TenorCountMismatch(uint256 expected, uint256 actual);
     error TenorMismatch(uint256 expected, uint256 actual);
     error UpdateTooFrequent(uint256 lastUpdate, uint256 minInterval);
@@ -420,6 +427,11 @@ abstract contract BaseTimelockedOracle is Ownable2Step, EIP712, ERC165, ITenorRa
         if (lastObservedAt > 0 && observedAt < lastObservedAt + minUpdateIntervalSec) {
             revert UpdateTooFrequent(lastObservedAt, minUpdateIntervalSec);
         }
+        // Replay floor that survives every reset. A forced bounds activation or a tenor
+        // change zeroes `lastObservedAt` and the stored `updatedAt`s, which switches off the
+        // cooldown above and the per-tenor ordering in `_validateRateVector`; without this,
+        // any unexpired report signed before the reset could be posted again.
+        if (observedAt <= highestObservedAt) revert ObservationNotAfterHighest(observedAt, highestObservedAt);
 
         if (len != tenorBuckets.length) revert TenorCountMismatch(tenorBuckets.length, len);
 
@@ -429,6 +441,7 @@ abstract contract BaseTimelockedOracle is Ownable2Step, EIP712, ERC165, ITenorRa
 
         lastPostTimestamp = block.timestamp;
         lastObservedAt = observedAt;
+        highestObservedAt = observedAt;
     }
 
     /**
@@ -626,7 +639,8 @@ abstract contract BaseTimelockedOracle is Ownable2Step, EIP712, ERC165, ITenorRa
      *      change *can* land in between).
      *
      *      The reset below makes the next post a first post for the new set — it skips the
-     *      `maxRateChangeWad` and `minUpdateIntervalSec` continuity checks. That is inherent
+     *      `maxRateChangeWad` and `minUpdateIntervalSec` continuity checks, though not the
+     *      `highestObservedAt` replay floor. That is inherent
      *      to a genuine bucket change and is the accepted residual documented on
      *      `setTenorBuckets`; what the queue-time gate removes is the ability to reach this
      *      reset *without* changing the bucket set.
@@ -663,6 +677,12 @@ abstract contract BaseTimelockedOracle is Ownable2Step, EIP712, ERC165, ITenorRa
 
     // ============ Timelocked Signer Management ============
 
+    /// @dev Membership and threshold changes activate independently, and a threshold cannot be
+    ///      queued above the current signer count. Rotating a member in place under a threshold
+    ///      of 2 or more therefore passes through an intermediate policy (e.g. 2-of-3 after adding
+    ///      the replacement) that accepts signer pairs neither the old nor the target policy would.
+    ///      Rotate such policies by deploying a new instance with the full target set and threshold
+    ///      and repointing the fronting wrapper(s). In-place add/remove is safe for 1-of-N.
     function queueAddSigner(address signer) external onlyOwner {
         if (signer == address(0)) revert InvalidSignerAddress();
         if (_signers.contains(signer)) revert SignerAlreadyAuthorized(signer);
@@ -864,7 +884,9 @@ abstract contract BaseTimelockedOracle is Ownable2Step, EIP712, ERC165, ITenorRa
      *         `_validateTenorsAndCadence` to skip its cooldown check (its
      *         `lastObservedAt > 0` guard fails), so any in-bounds curve lands
      *         without needing a `maxRateChangeWad` increase, a `maxAgeSec`
-     *         staleness wait, or a `minUpdateIntervalSec` cadence wait.
+     *         staleness wait, or a `minUpdateIntervalSec` cadence wait. It must be
+     *         observed after `highestObservedAt`, which the reset leaves in place, so
+     *         a report signed before activation cannot be replayed as the recovery.
      *
      *         Between activation and the next valid post, reads return
      *         `isValid=false`. Cap that gap by coordinating with the keeper to

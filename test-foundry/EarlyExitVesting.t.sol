@@ -66,6 +66,8 @@ contract EarlyExitVestingTest is BaseTest {
             false,
             1,
             Types.RateConvention.Cumulative,
+            0, // buyRateLimitWad
+            false, // capEarlyExitGain
             address(0), // expectedFeeToken
             0, // maxFeeAmount
             type(uint256).max // deadline
@@ -723,6 +725,8 @@ contract VestBurnBasisFuzzTest is BaseTest {
             address(refO), address(baseO), address(floatBaseO), address(token),
             1e18, TERM, 0.01e18, 0.7e18, 0.05e18, true, DEFAULT_EARLY_EXIT_FEE, DEFAULT_LIQ_INCENTIVE,
             11, 15 days, address(rpO), address(rpO), false, 1, Types.RateConvention.Cumulative,
+            0, // buyRateLimitWad
+            false, // capEarlyExitGain
             address(0), 0, type(uint256).max
         );
         _supplyCollateral(lp1, mkt, LP_AMT);
@@ -788,6 +792,8 @@ contract SpotVestBasisTest is BaseTest {
             address(spotRef), address(spotBase), address(spotFloatBase), address(token),
             1e18, TERM, 0.01e18, 0.7e18, 0.05e18, true, DEFAULT_EARLY_EXIT_FEE, DEFAULT_LIQ_INCENTIVE,
             11, 15 days, address(spotRP), address(spotRP), false, 1, Types.RateConvention.SpotRate,
+            0, // buyRateLimitWad
+            false, // capEarlyExitGain
             address(0), 0, type(uint256).max
         );
     }

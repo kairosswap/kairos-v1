@@ -1,29 +1,6 @@
 // SPDX-License-Identifier: BUSL-1.1
 pragma solidity 0.8.34;
 
-interface IWETH {
-    function deposit() external payable;
-    function withdraw(uint256 amount) external;
-    function transfer(address to, uint256 value) external returns (bool);
-    function transferFrom(address from, address to, uint256 value) external returns (bool);
-    function balanceOf(address account) external view returns (uint256);
-    function approve(address spender, uint256 amount) external returns (bool);
-    function allowance(address owner, address spender) external view returns (uint256);
-}
-
-// Minimal ERC20 interface for decimals detection
-interface IERC20Decimals {
-    function decimals() external view returns (uint8);
-}
-
-interface IBaseSwapRateOracle {
-    function baseSwapRateWad() external view returns (uint256);
-}
-
-interface ICollateralPriceOracle {
-    function collateralPriceWad() external view returns (uint256);
-}
-
 interface IChainlinkOracle {
     function latestRoundData()
         external
@@ -74,8 +51,10 @@ interface ITenorRateOracle is IOracleMetadata {
 /// @notice Optional capability advertised by a base-rate oracle whose per-tenor quote is a full-tenor
 ///         compounded-equivalent (bumped) rate B — i.e. B·tenor/YEAR == exp(r·tenor/YEAR) − 1. A `true`
 ///         answer tells the interim (accrued-only) valuation to accrue the fixed leg on the compounded
-///         curve so it tracks a convex Cumulative floating leg; oracles quoting a simple/un-bumped rate
-///         return `false` (or omit this interface, treated as `false`) and keep straight-line accrual.
+///         curve so it tracks a convex Cumulative floating leg; oracles quoting an un-bumped rate return
+///         `false` (or omit this interface, treated as `false`) and keep straight-line accrual. `false`
+///         attests only that the bump is absent, not the rate's representation: a simple annual rate
+///         and an un-bumped continuously compounded rate (e.g. `RawIndexBaseRateV1`) both return it.
 ///
 /// @dev    IMPLEMENTER CONTRACT for a `true` return: the per-tenor rate B returned by `getRateByTenor`
 ///         MUST satisfy the identity `1 + B·tenor/YEAR == exp(r·tenor/YEAR)`, where `r` is the
@@ -136,22 +115,13 @@ interface ICumulativeRateOracle is IOracleMetadata {
 ///         that advertises this interface via ERC-165. Implementations should be safe to call
 ///         from anyone and cheap to reject when called too early (e.g. revert `TooEarly`).
 ///         Pokeable oracles MUST also advertise `IPokeable` via `supportsInterface`.
+/// @dev Read-invariance contract. poke() may only advance internal history: it MUST NOT
+///      change the value of a valid read and MUST NOT invalidate one. It may restore a read
+///      that was invalid or reverting (a ring past its liveness gap), which is safe because
+///      no consumer prices an invalid read. SwapCore reads oracles from views that cannot
+///      poke and pokes from permissionless paths, so a value that steps at poke would let
+///      anyone mark against the un-poked quote and settle against the post-poke one.
+///      Non-pokeable feeds satisfy this trivially.
 interface IPokeable {
     function poke() external;
-}
-
-/// @notice Signed rate oracle — extends IRateOracle with EIP-712 N-of-M rate setting + admin
-interface IKairosOracle is IRateOracle {
-    function setRate(int256 newRate, uint256 deadline, bytes[] calldata signatures) external;
-    function setMaxAge(uint256 newMaxAge) external;
-    function setMaxRateChange(uint256 newMaxRateChange) external;
-    function setRateBounds(int256 newMin, int256 newMax) external;
-}
-
-/// @notice Legacy owner-only oracle interface
-interface IKairosOracleBeta {
-    function setReferenceRate(int256 newRate) external;
-    function getRate() external view returns (int256 rate, bool isValid);
-    function decimals() external view returns (uint8);
-    function description() external view returns (string memory);
 }

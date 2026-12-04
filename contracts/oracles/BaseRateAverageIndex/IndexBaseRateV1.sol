@@ -189,6 +189,7 @@ contract IndexBaseRateV1 is ITenorRateOracle, IPokeable, ReentrancyGuard, ERC165
     error InvalidSeed();
     error TooEarly();
     error MaxLiveGapTooLarge();
+    error IndexOverflow();
 
     // ============ Constructor ============
 
@@ -250,6 +251,10 @@ contract IndexBaseRateV1 is ITenorRateOracle, IPokeable, ReentrancyGuard, ERC165
 
         (uint256 idx, bool ok) = _source.getCumulativeIndex();
         if (!ok) revert SourceInvalid();
+        // Bounds-check before packing into Observation.rayIndex: a silent truncation would corrupt
+        // the ring's monotonicity and interpolation invariants. Read-path counterpart is the
+        // `liveIdx > type(uint192).max` gate in `_realizedTwar`.
+        if (idx > type(uint192).max) revert IndexOverflow();
 
         // Seed validation — mandatory; eliminates the V1-style 12h dead zone post-deploy.
         if (block.timestamp < _twarWindowSec) revert InvalidSeed();
@@ -356,6 +361,9 @@ contract IndexBaseRateV1 is ITenorRateOracle, IPokeable, ReentrancyGuard, ERC165
             emit IndexClamped(idx, lastIdx);
             idx = lastIdx;
         }
+        // Bounds-check before packing into Observation.rayIndex — same rationale as the
+        // constructor's check.
+        if (idx > type(uint192).max) revert IndexOverflow();
 
         if (advanced) {
             head = (head + 1) % N;
@@ -620,11 +628,11 @@ contract IndexBaseRateV1 is ITenorRateOracle, IPokeable, ReentrancyGuard, ERC165
  *         sub-exponentially, so the un-bumped `r` sits at the lower (idle-floor) bound of realized
  *         growth, tenor-independent.
  *
- *         Precondition: use as the base-rate oracle for BUY_FLOATING markets only, where the buyer
- *         RECEIVES the fixed leg — quoting the lower bound keeps the pool from paying a fixed leg the
- *         reference index cannot cover; any surplus from an actively compounding source accrues to
- *         the pool. Pair it with its `parent` on the BUY_FIXED side; `createMarket` enforces the
- *         shared ring (E615).
+ *         Precondition: use as the base-rate oracle for the BUY_FLOATING side of Cumulative markets
+ *         only, where the buyer RECEIVES the fixed leg — quoting the lower bound keeps the pool from
+ *         paying a fixed leg the reference index cannot cover; any surplus from an actively compounding
+ *         source accrues to the pool. Pair it with its `parent` on the BUY_FIXED side; `createMarket`
+ *         enforces the shared ring (E615).
  *
  * @dev Operational note: only the PARENT is poked. A keeper that previously poked a standalone raw
  *      twin pokes the parent instead — one ring feeds both sides.
@@ -678,8 +686,10 @@ contract RawIndexBaseRateV1 is ERC165, ITenorRateOracle, ICompoundedTenorQuote, 
         return (rates, true);
     }
 
-    /// @notice The raw (un-bumped) quote is a simple rate, NOT compounded-equivalent, so interim
-    ///         valuations accrue its fixed leg straight-line.
+    /// @notice The quote is the parent's realized log-TWAR, an annualized continuously compounded rate
+    ///         without the full-tenor exp bump, so interim valuations accrue its fixed leg straight-line.
+    ///         `false` attests only that the bump is absent, not that the quote is a simple annual rate:
+    ///         this view is not a SpotRate quote.
     function isCompoundedTenorQuote() external pure returns (bool) {
         return false;
     }

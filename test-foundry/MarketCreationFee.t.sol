@@ -299,6 +299,8 @@ contract MarketCreationFeeTest is Test, CoreDeployer {
             false,
             1, // minCollateral
             Types.RateConvention.Cumulative, // rateConvention
+            0, // buyRateLimitWad
+            false, // capEarlyExitGain
             address(0), // expectedFeeToken
             0, // maxFeeAmount
             type(uint256).max // deadline
@@ -334,6 +336,8 @@ contract MarketCreationFeeTest is Test, CoreDeployer {
             false,
             1, // minCollateral
             Types.RateConvention.Cumulative, // rateConvention
+            0, // buyRateLimitWad
+            false, // capEarlyExitGain
             address(0), // expectedFeeToken
             0, // maxFeeAmount
             type(uint256).max // deadline
@@ -380,6 +384,8 @@ contract MarketCreationFeeTest is Test, CoreDeployer {
             false,
             1, // minCollateral
             Types.RateConvention.Cumulative, // rateConvention
+            0, // buyRateLimitWad
+            false, // capEarlyExitGain
             address(usdc), // expectedFeeToken
             FEE_AMOUNT, // maxFeeAmount
             type(uint256).max // deadline
@@ -433,6 +439,8 @@ contract MarketCreationFeeTest is Test, CoreDeployer {
             false,
             1, // minCollateral
             Types.RateConvention.Cumulative, // rateConvention
+            0, // buyRateLimitWad
+            false, // capEarlyExitGain
             address(usdc), // expectedFeeToken
             FEE_AMOUNT, // maxFeeAmount
             type(uint256).max // deadline
@@ -466,6 +474,8 @@ contract MarketCreationFeeTest is Test, CoreDeployer {
             false,
             1, // minCollateral
             Types.RateConvention.Cumulative, // rateConvention
+            0, // buyRateLimitWad
+            false, // capEarlyExitGain
             address(usdc), // expectedFeeToken
             FEE_AMOUNT, // maxFeeAmount
             type(uint256).max // deadline
@@ -502,6 +512,8 @@ contract MarketCreationFeeTest is Test, CoreDeployer {
             false,
             1, // minCollateral
             Types.RateConvention.Cumulative, // rateConvention
+            0, // buyRateLimitWad
+            false, // capEarlyExitGain
             address(usdc), // expectedFeeToken
             FEE_AMOUNT, // maxFeeAmount
             type(uint256).max // deadline
@@ -542,6 +554,8 @@ contract MarketCreationFeeTest is Test, CoreDeployer {
                 false,
                 1, // minCollateral
                 Types.RateConvention.Cumulative, // rateConvention
+                0, // buyRateLimitWad
+                false, // capEarlyExitGain
                 address(usdc), // expectedFeeToken
                 FEE_AMOUNT, // maxFeeAmount
                 type(uint256).max // deadline
@@ -592,6 +606,8 @@ contract MarketCreationFeeTest is Test, CoreDeployer {
             false,
             1, // minCollateral
             Types.RateConvention.Cumulative, // rateConvention
+            0, // buyRateLimitWad
+            false, // capEarlyExitGain
             address(usdc), // expectedFeeToken
             FEE_AMOUNT, // maxFeeAmount
             type(uint256).max // deadline
@@ -628,6 +644,8 @@ contract MarketCreationFeeTest is Test, CoreDeployer {
             false,
             1, // minCollateral
             Types.RateConvention.Cumulative, // rateConvention
+            0, // buyRateLimitWad
+            false, // capEarlyExitGain
             address(usdc), // expectedFeeToken
             newFeeAmount, // maxFeeAmount
             type(uint256).max // deadline
@@ -674,6 +692,8 @@ contract MarketCreationFeeTest is Test, CoreDeployer {
             false,
             1, // minCollateral
             Types.RateConvention.Cumulative, // rateConvention
+            0, // buyRateLimitWad
+            false, // capEarlyExitGain
             address(usdc), // expectedFeeToken
             FEE_AMOUNT, // maxFeeAmount
             type(uint256).max // deadline
@@ -725,6 +745,8 @@ contract MarketCreationFeeTest is Test, CoreDeployer {
             false,
             1, // minCollateral
             Types.RateConvention.Cumulative, // rateConvention
+            0, // buyRateLimitWad
+            false, // capEarlyExitGain
             address(usdc), // expectedFeeToken
             FEE_AMOUNT, // maxFeeAmount
             type(uint256).max // deadline
@@ -760,6 +782,8 @@ contract MarketCreationFeeTest is Test, CoreDeployer {
             false,
             1, // minCollateral
             Types.RateConvention.Cumulative, // rateConvention
+            0, // buyRateLimitWad
+            false, // capEarlyExitGain
             address(0), // expectedFeeToken
             0, // maxFeeAmount
             type(uint256).max // deadline
@@ -806,6 +830,8 @@ contract MarketCreationFeeTest is Test, CoreDeployer {
             false,
             1, // minCollateral
             Types.RateConvention.Cumulative, // rateConvention
+            0, // buyRateLimitWad
+            false, // capEarlyExitGain
             address(0), // expectedFeeToken
             ethFee, // maxFeeAmount
             type(uint256).max // deadline
@@ -855,6 +881,8 @@ contract MarketCreationFeeTest is Test, CoreDeployer {
             false,
             1, // minCollateral
             Types.RateConvention.Cumulative, // rateConvention
+            0, // buyRateLimitWad
+            false, // capEarlyExitGain
             address(0), // expectedFeeToken
             ethFee, // maxFeeAmount
             type(uint256).max // deadline
@@ -898,6 +926,8 @@ contract MarketCreationFeeTest is Test, CoreDeployer {
             false,
             1, // minCollateral
             Types.RateConvention.Cumulative, // rateConvention
+            0, // buyRateLimitWad
+            false, // capEarlyExitGain
             address(0), // expectedFeeToken
             ethFee, // maxFeeAmount
             type(uint256).max // deadline
@@ -942,6 +972,8 @@ contract MarketCreationFeeTest is Test, CoreDeployer {
             false,
             1, // minCollateral
             Types.RateConvention.Cumulative, // rateConvention
+            0, // buyRateLimitWad
+            false, // capEarlyExitGain
             address(0), // expectedFeeToken
             ethFee, // maxFeeAmount
             type(uint256).max // deadline
@@ -988,6 +1020,8 @@ contract MarketCreationFeeTest is Test, CoreDeployer {
             false,
             1, // minCollateral
             Types.RateConvention.Cumulative, // rateConvention
+            0, // buyRateLimitWad
+            false, // capEarlyExitGain
             address(usdc), // expectedFeeToken
             FEE_AMOUNT, // maxFeeAmount
             type(uint256).max // deadline
@@ -1030,6 +1064,8 @@ contract MarketCreationFeeTest is Test, CoreDeployer {
             false,
             1, // minCollateral
             Types.RateConvention.Cumulative, // rateConvention
+            0, // buyRateLimitWad
+            false, // capEarlyExitGain
             address(0), // expectedFeeToken
             ethFee, // maxFeeAmount
             type(uint256).max // deadline
@@ -1080,6 +1116,8 @@ contract MarketCreationFeeTest is Test, CoreDeployer {
             false,
             1, // minCollateral
             Types.RateConvention.Cumulative, // rateConvention
+            0, // buyRateLimitWad
+            false, // capEarlyExitGain
             address(usdc), // expectedFeeToken
             feeAmount, // maxFeeAmount
             type(uint256).max // deadline
@@ -1104,6 +1142,8 @@ contract MarketCreationFeeTest is Test, CoreDeployer {
             MAX_KINK_FEE, true, EARLY_EXIT_FEE, LIQUIDATION_INCENTIVE, NUM_BUCKETS, BUCKET_INTERVAL,
             address(riskPremiumOracle), address(riskPremiumOracle), false, 1,
             Types.RateConvention.Cumulative,
+            0, // buyRateLimitWad
+            false, // capEarlyExitGain
             expectedFeeToken, maxFeeAmount, deadline
         );
     }
@@ -1298,6 +1338,8 @@ contract ReentrantMultisig {
             liquidationIncentive, numBuckets, bucketInterval,
             riskPremiumOracle, riskPremiumOracle, false, 1,
             Types.RateConvention.Cumulative,
+            0, // buyRateLimitWad
+            false, // capEarlyExitGain
             address(0), // expectedFeeToken
             type(uint256).max, // maxFeeAmount
             type(uint256).max // deadline
@@ -1315,6 +1357,8 @@ contract ReentrantMultisig {
                 liquidationIncentive, numBuckets, bucketInterval,
                 riskPremiumOracle, riskPremiumOracle, false, 1,
                 Types.RateConvention.Cumulative,
+                0, // buyRateLimitWad
+                false, // capEarlyExitGain
                 address(0), // expectedFeeToken
                 type(uint256).max, // maxFeeAmount
                 type(uint256).max // deadline
@@ -1389,6 +1433,8 @@ contract ReentrantOwner {
             liquidationIncentive, numBuckets, bucketInterval,
             riskPremiumOracle, riskPremiumOracle, false, 1,
             Types.RateConvention.Cumulative,
+            0, // buyRateLimitWad
+            false, // capEarlyExitGain
             address(0), // expectedFeeToken
             type(uint256).max, // maxFeeAmount
             type(uint256).max // deadline
@@ -1406,6 +1452,8 @@ contract ReentrantOwner {
                 liquidationIncentive, numBuckets, bucketInterval,
                 riskPremiumOracle, riskPremiumOracle, false, 1,
                 Types.RateConvention.Cumulative,
+                0, // buyRateLimitWad
+                false, // capEarlyExitGain
                 address(0), // expectedFeeToken
                 type(uint256).max, // maxFeeAmount
                 type(uint256).max // deadline

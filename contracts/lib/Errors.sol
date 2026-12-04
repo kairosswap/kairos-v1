@@ -39,11 +39,15 @@ library Errors {
     error E412(); // Withdraw slippage: collateral received below minCollateralOut
     error E413(); // Withdrawal blocked: LP shares still vesting (same block as deposit)
     error E414(); // Pool underwater with active swaps: deposits blocked
-    error E415(); // Expired unsettled swaps exist: settle before depositing/withdrawing
+    error E415(); // Expired unsettled swaps exist: settle them before LP supply/withdraw or early exit
     error E416(); // Last share locked: active swaps require at least 1 share outstanding
     error E417(); // Profit-vest cap is active on a full last-LP exit of an idle pool: wait for vest to expire or do a partial withdrawal that leaves shares outstanding
     error E418(); // Withdraw slippage: shares to redeem above maxSharesToRedeem
     error E419(); // Outstanding early-exit vesting on a full last-LP exit of an idle pool: wait for it to drip in, or do a partial withdrawal that leaves shares outstanding
+    error E420(); // Permissionless adapter exit while the position's profit-vest cap binds beyond the dust band: the un-vested surplus would leak to co-LPs
+    error E421(); // Permissionless adapter exit while a liquidation gap is open (a buyer-side cap binds, or the accrued-only leg's lower bound clears the fair leg's upper): the pending recovery would leak to co-LPs
+    error E422(); // Permissionless adapter exit would forfeit more than the rounding tolerance of the withdrawn amount to co-LPs (a burn below the reported mark, the withheld settlement reserve, floor pricing, rounding)
+    error E423(); // Buy rate limit: this buy would lock more LP collateral than the market's per-window budget has left — retry once it refills (SwapFormulas.BUY_RATE_WINDOW) or buy less
 
     // ========== SETTLEMENT INDEX ERRORS (450-469) ==========
     error E450(); // No snapshot at/after expiry and the settlement grace period has not elapsed: call updateMarketRateIndex while the oracle is healthy, then retry. After expiry + Admin.settlementGracePeriodSec, settlement proceeds permissionlessly at the extrapolated last-known index (emits ExpiryIndexExtrapolated)
@@ -87,7 +91,7 @@ library Errors {
     error E702(); // Trade size exceeds available liquidity
     error E703(); // numBuckets must be between 1 and MAX_NUM_BUCKETS (181)
     error E704(); // bucketInterval must be between 1200 and swapTerm
-    error E705(); // numBuckets * bucketInterval must be >= swapTerm
+    error E705(); // numBuckets * bucketInterval must be >= swapTerm + bucketInterval
     error E706(); // totalLiquidity is zero
     error E707(); // availableLiquidity exceeds totalLiquidity
     error E710(); // Invalid reference rate oracle address
@@ -106,8 +110,10 @@ library Errors {
     error E723(); // Number of buckets must be > 0
     error E724(); // SafeCast: uint256 to int256 overflow
     error E725(); // Spot rate magnitude out of range: reading exceeds MAX_RATE_WAD before rate*time accumulation
-    error E726(); // Compound exponent overflow: accumulated rate * time exceeds expWad limit
+    error E726(); // Compound exponent out of range: accumulated rate * time would drive the index past MAX_INDEX
     error E728(); // Oracle index at floor: refuse swap entry to prevent corrupted entryFloatingIndex
     error E729(); // bucketInterval too fine (DoS): bucketInterval * MAX_ACTIVE_WINDOWS must be >= swapTerm
     error E730(); // Internal invariant: sub-bucket id absent from the occupancy set during virtual settlement
+    error E731(); // Rate index exceeds the uint208 snapshot bound — refuse rather than truncate
+    error E732(); // Buy rate limit above 100% of the pool per window
 }

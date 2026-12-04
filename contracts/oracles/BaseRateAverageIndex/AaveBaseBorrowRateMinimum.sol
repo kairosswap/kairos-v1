@@ -3,12 +3,20 @@ pragma solidity 0.8.34;
 
 import { IBaseRateMinimum } from "./IBaseRateMinimum.sol";
 
-/// @notice Minimal Aave V3 interfaces for reading the per-asset base variable borrow rate.
+/// @notice Minimal Aave V3 interfaces for reading the per-asset base variable borrow rate
+///         and the reserve's variable debt token.
 interface IAaveProtocolDataProvider {
     function getInterestRateStrategyAddress(address asset) external view returns (address);
+    function getReserveTokensAddresses(address asset)
+        external
+        view
+        returns (address aTokenAddress, address stableDebtTokenAddress, address variableDebtTokenAddress);
 }
 interface IAaveRateStrategy {
     function getBaseVariableBorrowRate(address asset) external view returns (uint256); // RAY (1e27)
+}
+interface IAaveVariableDebtToken {
+    function scaledTotalSupply() external view returns (uint256);
 }
 
 /**
@@ -19,9 +27,22 @@ interface IAaveRateStrategy {
  *         Aave's `ProtocolDataProvider` on every call so governance changes to the IRM
  *         strategy propagate automatically.
  *
+ *         The floor holds only while the borrow index is actually accruing. Aave persists the
+ *         variable borrow index only while the reserve's scaled variable debt is nonzero
+ *         (`ReserveLogic._updateIndexes`); at zero debt the index is flat no matter what R0
+ *         says, so a nonzero floor would quote a fixed leg the reference index cannot fund —
+ *         paid by the BUY_FLOATING pool for the whole term. In that state the adapter reports a
+ *         zero floor and the realized TWAR (flat index ⇒ 0) prices both sides on its own.
+ *         `CumulativeIndexBorrowAave` applies the same predicate to the index it reports.
+ *
+ *         The reserve must be listed at construction: the variable debt token is resolved once
+ *         and fixed (Aave keeps it for the life of a listing), so each read costs one debt-token
+ *         call plus the strategy lookup.
+ *
  * @dev Failure modes are returned as `(0, false)` — this adapter itself never reverts — so the
  *      failure surfaces as a typed signal the caller can act on rather than an opaque bubbled
  *      revert, keeping the adapter composable:
+ *        - `scaledTotalSupply` reverts → `(0, false)`
  *        - Strategy address resolves to `address(0)` → `(0, false)`
  *        - `getInterestRateStrategyAddress` reverts → `(0, false)`
  *        - `getBaseVariableBorrowRate` reverts → `(0, false)`
@@ -45,18 +66,29 @@ interface IAaveRateStrategy {
 contract AaveBaseBorrowRateMinimum is IBaseRateMinimum {
     IAaveProtocolDataProvider public immutable dataProvider;
     address public immutable asset;
+    IAaveVariableDebtToken public immutable variableDebtToken;
 
     error ZeroAddress();
+    error ReserveNotListed();
 
     constructor(address _dataProvider, address _asset) {
         if (_dataProvider == address(0)) revert ZeroAddress();
         if (_asset == address(0)) revert ZeroAddress();
         dataProvider = IAaveProtocolDataProvider(_dataProvider);
         asset = _asset;
+        (, , address debtToken) = IAaveProtocolDataProvider(_dataProvider).getReserveTokensAddresses(_asset);
+        if (debtToken == address(0)) revert ReserveNotListed();
+        variableDebtToken = IAaveVariableDebtToken(debtToken);
     }
 
     /// @inheritdoc IBaseRateMinimum
     function getMinimumWad() external view returns (uint256 minWad, bool ok) {
+        try variableDebtToken.scaledTotalSupply() returns (uint256 scaledDebt) {
+            if (scaledDebt == 0) return (0, true);
+        } catch {
+            return (0, false);
+        }
+
         try dataProvider.getInterestRateStrategyAddress(asset) returns (address strategy) {
             if (strategy == address(0)) return (0, false);
             try IAaveRateStrategy(strategy).getBaseVariableBorrowRate(asset) returns (uint256 baseRay) {

@@ -59,10 +59,14 @@ Error codes are organized by category for easier maintenance and debugging. Each
 | **E412** | Withdraw slippage: collateral received below minCollateralOut | "Withdraw slippage" | Slippage protection on withdrawal (collateral out) |
 | **E413** | Withdrawal blocked: LP shares still vesting | "Same block as deposit" | Flash loan protection: 1-block withdrawal lock |
 | **E414** | Pool underwater with active swaps: deposits blocked | "Underwater pool" | Prevents dilution attacks at MIN_SHARE_PRICE |
-| **E415** | Expired unsettled swaps exist | "Settle before depositing/withdrawing" | LP entry/exit blocked while an expired-unsettled swap sits at the queue head |
+| **E415** | Expired unsettled swaps exist | "Settle the expired swap first" | LP supply/withdraw and early exit blocked while an expired-unsettled swap sits at the queue head; `makePayment` on that swap (permissionless) clears it |
 | **E416** | Last share locked | "At least 1 share must remain" | Active swaps require ≥1 share outstanding; blocks burning the final share |
 | **E417** | Profit-vest cap active on full last-LP exit of idle pool | "Wait for vest or leave shares outstanding" | Full last-LP idle-pool exit while the profit-vest cap is active |
 | **E418** | Withdraw slippage: shares to redeem above maxSharesToRedeem | "Withdraw share slippage" | Share-burn cap (amount-mode dual of E412/minCollateralOut) exceeded |
+| **E419** | Outstanding early-exit vesting on a full last-LP exit of an idle pool | "Wait for the reserve to drip in or leave shares outstanding" | The withheld settlement reserve would be orphaned with no shares to own it |
+| **E420** | Permissionless adapter exit while the profit-vest cap binds | "Cannot force-deallocate while the vault's profit-vesting window is active" | `withdrawCollateralWithValuation(permissionless=true)` only; the un-vested surplus would leak to co-LPs |
+| **E421** | Permissionless adapter exit while a liquidation gap is open | "Cannot force-deallocate while the market has a pending liquidation" | A buyer-side cap binds, or the accrued-only leg's lower bound clears the fair leg's upper; the allocator path is exempt |
+| **E422** | Permissionless adapter exit would forfeit value to co-LPs | "Cannot force-deallocate: the exit would forfeit value to the market's other LPs" | Leak above the caller's tolerance of the withdrawn amount — the vault's forceDeallocatePenalty on the same amount, floored at 1 ppm — (burn below the reported mark, withheld reserve, floor pricing, rounding; the dust-bucket bracket is not counted); sole-LP pools exempt |
 
 **When these occur:** During collateral operations (supply, withdraw, swap creation).
 
@@ -194,14 +198,15 @@ For a contract with 54 require statements like SwapCore, this can save substanti
 | `createMarket` | E200 |
 | `_initializeMarket` | E301 |
 | `getPosition` | E204, E300 |
-| `withdrawCollateral` | E103, E206, E300, E400, E405, E407, E412, E413, E415, E416, E417, E418 |
+| `withdrawCollateral` | E103, E206, E300, E400, E405, E407, E412, E413, E415, E416, E417, E418, E419 |
+| `withdrawCollateralWithValuation` | E300, E400, E405, E407, E412, E413, E415, E416, E417, E418, E419, E420, E421, E422 |
 | `updateMarketRateIndex` | E300 |
 | `isUserLpInMarket` | E300 |
 | `supplyCollateral` | E201, E300, E414 |
 | `buySwap` | E201, E300, E304, E403, E404 |
 | `getSwapNetAmount` | E300, E500 |
 | `makePayment` | E300 |
-| `exitSwapEarly` | E203, E300, E500, E501, E502, E505, E506, E550 |
+| `exitSwapEarly` | E203, E206, E300, E415, E500, E501, E502, E505, E506, E550, E552 |
 | `settleAllMarketsLP` | |
 | `settleAllSwapsBuyer` | |
 | `setMarketUtilFeeWad` | E300, E600, E601, E602, E603 |

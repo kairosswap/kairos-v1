@@ -207,6 +207,8 @@ contract AmountScaleStress is BaseTest {
             false,
             1,
             Types.RateConvention.Cumulative,
+            0, // buyRateLimitWad
+            false, // capEarlyExitGain
             address(0),
             0,
             type(uint256).max

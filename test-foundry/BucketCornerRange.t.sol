@@ -140,9 +140,11 @@ contract BucketCornerRange is Test {
 
         uint32 swapTerm = uint32(3600 + (seed % (365 days)));
         uint256 currentTime = 2_000_000_000 + (seed % 400 days);
-        // entry-time box within [currentTime - 2*term, currentTime] so elapsed is well-defined.
+        // entry-time box within [currentTime - 2*term, currentTime) so elapsed is well-defined. Elapsed
+        // stays > 0: a zero-elapsed corner prices its index growth over 1s, which the monolith skips
+        // (a real bucket at elapsed 0 has no growth) — pinned in BucketCornerZeroElapsed.t.sol.
         uint256 span = uint256(swapTerm) * 2;
-        uint256 tHi = currentTime - (seed % (span / 2 + 1));
+        uint256 tHi = currentTime - 1 - (seed % (span / 2));
         uint256 tLo = ((seed >> 7) & 1) == 0 ? tHi : (tHi > (seed % (span / 2 + 1)) ? tHi - (seed % (span / 2 + 1)) : 0);
         if (tLo > tHi) (tLo, tHi) = (tHi, tLo);
 
@@ -271,6 +273,33 @@ contract BucketCornerRange is Test {
         p.accruedOnly = false;
         p.projectedRate = 0.05e18;
         _assertEquiv(p);
+    }
+
+    /// A box whose index corner is the live index has no growth to carry, so its zero-elapsed
+    /// corner matches the monolith's zero-elapsed skip exactly. Deriving it anyway would return
+    /// the average-index reconstruction's rounding residual (negative growth, a few token atoms at
+    /// this index and notional) instead of 0.
+    function test_zeroElapsed_liveIndexCorner_matchesMonolith() public {
+        uint256 liveIdx = 1_050_000_000_123_456_789_012_345_678;
+        for (uint256 conv = 0; conv < 3; conv++) {
+            for (uint256 rt = 0; rt < 2; rt++) {
+                SwapFormulas.CornerRangeParams memory p = _base();
+                p.convention = Types.RateConvention(uint8(conv));
+                p.rateType = Types.RateType(uint8(rt));
+                p.rHi = 0.09e18;
+                p.iLo = liveIdx;
+                p.iHi = liveIdx;
+                p.oracleIndex = liveIdx;
+                p.tHi = p.currentTime;
+                // Whole box in the valuation block, then a box with an older member at the same index.
+                p.tLo = p.currentTime;
+                _assertEquiv(p);
+                _assertDualEquiv(p, false, 0.05e18);
+                p.tLo = p.currentTime - 10 days;
+                _assertEquiv(p);
+                _assertDualEquiv(p, true, 0.05e18);
+            }
+        }
     }
 
     // ── Dual-range equivalence: calculateBucketPnLDualRange == two single calls (accrued + fair) ──

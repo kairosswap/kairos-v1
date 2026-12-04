@@ -6,14 +6,14 @@ import { console } from "forge-std/console.sol";
 
 /// @notice LOCAL-ONLY probe (Dbg* excluded from CI). Measures the "cap-binding tax": the LP
 ///         withdraw (burn) share-price haircut when an in-band-dispersed sub-bucket cap-binds and
-///         the netting certificate MISSES, forcing the conservative composition bracket
-///         (BucketBoundsLib), vs a CALM control cohort at the same rate where the certificate FIRES
+///         the netting gate fails, forcing the conservative composition bracket
+///         (BucketBoundsLib), vs a CALM control cohort at the same rate where the bucket nets
 ///         (netted == bracket, zero spread).
 ///
 ///         Method: two identical single-bucket books, differing ONLY in in-band dispersion.
-///          - CALM: two members at the band CENTER +/- 0.0002 (degenerate box -> cert fires).
-///          - DISPERSED: two members at the band LOW and HIGH edges (max in-band spread -> cert
-///            can miss once a member's clamp binds).
+///          - CALM: two members at the band CENTER +/- 0.0002 (degenerate box -> nets).
+///          - DISPERSED: two members at the band LOW and HIGH edges (max in-band spread -> the
+///            gate can fail once a member's clamp binds).
 ///         The burn price is read via getPoolBurnPrice(mkt) — EXACTLY the share price
 ///         withdrawCollateral pays (SwapCore.withdrawCollateral: `sharePrice = getPoolBurnPrice`),
 ///         so it is the true LP-visible value. A parallel real withdraw cross-checks it.
@@ -75,7 +75,7 @@ contract DbgCapBindTax is BaseTest {
             address(refO), address(fixedO), address(floatO), address(token),
             leverage, TERM, 0.01e18, 0.7e18, 0, true, 0, 0.05e18, NBUCK, BI,
             address(0), address(0), false, 1,
-            conv, address(0), type(uint256).max, type(uint256).max
+            conv, 0, false, address(0), type(uint256).max, type(uint256).max
         );
         _fund(buyer, 100_000_000e6);
         if (incumbentSupply > 0) {
@@ -164,7 +164,7 @@ contract DbgCapBindTax is BaseTest {
         console.log(label);
         console.log("  LP shares:", sharesLp, " bucket notional (2 members, token units):", 2 * NOTIONAL);
         // Cap-binding onset = first day the buyer-side cap binds (anyBucketCapBinds) -> the netting
-        // certificate misses and the bucket falls to the conservative composition bracket.
+        // netting gate fails and the bucket falls to the conservative composition bracket.
         uint256 onsetDay = 0;
         for (uint256 i = 0; i < n; i++) {
             if (cbD[i]) { onsetDay = daysGrid[i]; break; }
@@ -462,7 +462,7 @@ contract DbgCapBindTax is BaseTest {
             address(refO), address(fixedO), address(floatO), address(token),
             leverage, TERM, 0, 0.7e18, 0, true, 0, 0.05e18, NBUCK, BI, // utilFeeSlopeWad = 0
             address(premO), address(premO), false, 1,
-            Types.RateConvention.Cumulative, address(0), type(uint256).max, type(uint256).max
+            Types.RateConvention.Cumulative, 0, false, address(0), type(uint256).max, type(uint256).max
         );
         _fund(buyer, 100_000_000e6);
         _fund(lp, LP_SUPPLY);

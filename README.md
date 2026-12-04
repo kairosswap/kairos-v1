@@ -41,10 +41,10 @@ KairosSwap has undergone prior security reviews. The reports are published at
 
 | | |
 |---|---|
-| Source commit | `60e4084a44509ee4abf3fee00cdeaad6f8ce5c58` |
-| Generated at | `2026-09-14T16:17:29.981Z` |
+| Source commit | `115485d719dd9705609c32480c3a8103ce77c916` |
+| Generated at | `2026-12-04T21:02:54.187Z` |
 | Audit-scope files (listed / pulled in to compile) | 32 / 0 |
-| Test-support files (tests + mocks, **not** audit scope) | 213 |
+| Test-support files (tests + mocks, **not** audit scope) | 239 |
 
 Every **audit-scope** file (`contracts/`) is hash-pinned in [`manifest.json`](./manifest.json)
 (`files[]`) and the table below — these are copied byte-for-byte, so their hashes pin back to the
@@ -106,19 +106,20 @@ To match source to on-chain bytecode. Core protocol contracts:
 | Contract | base | mainnet |
 |---|---|---|
 | `Admin` | `0xa41704146AA45cb89D29aE2B317ee05D4d7bbB2C` | `0x270C1E07Bb33a57B2081012DeB9ba00b40268999` |
-| `BucketBoundsLib` | `0x9A6D644261a742150883c351Cc9848c994d4BF95` | `0x648EaD9626Da44a4aa4DD5B79376bF7f686F328A` |
-| `Errors` | `0x6bfB91bA3306270D56CF9659316D48c35Cf620C3` | `0x06ee4e117121A602975BEFb0F7dF4AF69371832C` |
-| `PoolInternalsLib` | `0x35c822803fC8c2C84d850e3122222F020701A519` | `0xDf3eBEF2E8ebd0941329e3EBC827F8eF1e11E6d4` |
-| `RateIndexLib` | `0xE9Aff1433B4C75d47f02b2FD2D5779De0B26A414` | `0x485ba2BBe8458Fa102A4280425F759434Af39836` |
+| `BucketBoundsLib` | `0x9A6D644261a742150883c351Cc9848c994d4BF95` | `0xaDf84a9d10baF48411CCb5d438f5C94e3058aA82` |
+| `Errors` | `0x6bfB91bA3306270D56CF9659316D48c35Cf620C3` | `0x0b092CB0e4Db2213e0CE2F890a1089E9ac159914` |
+| `OraclePokeLib` | — | `0xB749B4E7bD5AeC76686aBc3386215Db60C49826c` |
+| `PoolInternalsLib` | `0x35c822803fC8c2C84d850e3122222F020701A519` | `0x477F317b49D88e884770746f711E8b311211d7c9` |
+| `RateIndexLib` | `0xE9Aff1433B4C75d47f02b2FD2D5779De0B26A414` | `0x029905a3897aAA48871d4AF0CB9dc3a1a5837B8a` |
 | `SwapCore` (= `SwapStore` proxy; SwapCore ABI at this address) | `0x43AA61834a0beBdC2023a0140aCFAb00A675EE90` | `0x8d271F5196Dd19E9C4A117ff8053285134582895` |
-| `SwapCoreImpl` | `0xb43AAEd98E2a6287c6934af264749c79ce89FE67` | `0xdC583a3834347ff61A0B347d7Af8D6542e01F03C` |
-| `SwapFormulas` | `0x8b93652Ff37d63e5Ee6B4c28EE9CB1D2aB04D3Aa` | `0x02761017D3BC913388D5b3F41c165Cc3F4318410` |
+| `SwapCoreImpl` | `0xb43AAEd98E2a6287c6934af264749c79ce89FE67` | `0xB715849Ece023CFB9f02d2AD28dccA3778f0EDAD` |
+| `SwapFormulas` | `0x8b93652Ff37d63e5Ee6B4c28EE9CB1D2aB04D3Aa` | `0x1E029f4F6bF5d881B391c72421b314Fec3A7E462` |
 | `SwapPositionWrapper` | `0xdeD1FEE348C8793B46896F27A7D3B299FdA4a70D` | `0xF2FB84cC6cfB178EF4c9F559A1beaaD2A698457E` |
 | `SwapStore` | `0x43AA61834a0beBdC2023a0140aCFAb00A675EE90` | `0x8d271F5196Dd19E9C4A117ff8053285134582895` |
 | `SwapStoreGovernor` | `0x10Ac3b13c115CcEEB9D3dD28f7b31e662AaA3771` | `0x5eE50B1269158AdE85d3713B2fE9856c9C31Af1E` |
-| `Utils` | `0x420370E7438A45D342b6c5D700a53cD56862aC41` | `0xa98DD284776b4eF615984a90596ef7DF58D9D17A` |
-| `Views` | `0x233Df4536C38Bdc029ff54BfAC5F408A79dE95c4` | `0x91a42cAEB51C016465A99396aF63cAe2D5Ac8bC0` |
-| `VirtualShareLib` | `0x561e285B9069e5f961Df125bF44eB011D6E3AF27` | `0x716d8B526B1deD0B3f23cE72c64C9B43C9E9B1E1` |
+| `Utils` | `0x420370E7438A45D342b6c5D700a53cD56862aC41` | `0x9D005caeB09A22dfc6441ef021778017C73b467b` |
+| `Views` | `0x233Df4536C38Bdc029ff54BfAC5F408A79dE95c4` | `0x63b3b36dFFf576aF5FCDA97C09ebDe21F8a1C976` |
+| `VirtualShareLib` | `0x561e285B9069e5f961Df125bF44eB011D6E3AF27` | `0xB05CBb80C73Db8e01311A22b48Ed3E37B9D6DD1F` |
 
 ### Oracle stacks
 
@@ -153,34 +154,34 @@ from source by design); it's listed by path in [`manifest.json`](./manifest.json
 | File | Source | nSLOC | gitBlobSha | sha256 |
 |---|---|---|---|---|
 | `contracts/Admin.sol` | listed | 277 | `3cb66f40666377e912c5aca743499771664646f5` | `8e97ec03053c9ce5…` |
-| `contracts/SwapCore.sol` | listed | 849 | `8aa287672d2427c6d3f9ae51d74e0a14116609ed` | `82ea325bab264414…` |
-| `contracts/SwapPositionWrapper.sol` | listed | 259 | `210bdba287f9a613992b47a1996245e2388bfe92` | `ffcbe4fd480998f8…` |
+| `contracts/SwapCore.sol` | listed | 868 | `2ebf8dabb1576eb328e75f76f66d5fa63cf076a7` | `734cedd63ba9c0b3…` |
+| `contracts/SwapPositionWrapper.sol` | listed | 259 | `c909cba3c0322303cec6dbcd2dbf0685b5868b21` | `037c7dfd6caa75ad…` |
 | `contracts/SwapStore.sol` | listed | 23 | `ecd7ce505d119e99bda4324e50adf453c3339768` | `b9dedb04160d330b…` |
 | `contracts/SwapStoreGovernor.sol` | listed | 181 | `513baeebacaf0a4ae1849bbc4590620548cb626f` | `bdcd2636333da7bf…` |
-| `contracts/interfaces/External.sol` | listed | 68 | `8b123d08e08bba241799e7d955f95247f4685842` | `75690e3c158e5886…` |
-| `contracts/interfaces/ISwapCore.sol` | listed | 118 | `9805f8af1a3cafbcca54efa70ed4eb95757136c5` | `4acb5544b53f925f…` |
+| `contracts/interfaces/External.sol` | listed | 38 | `f4ca83d554a9c599ace628160f74ba0ab402cca1` | `b5fed088da2bf15c…` |
+| `contracts/interfaces/ISwapCore.sol` | listed | 129 | `176d60f7a5bdb8631cd2a49c03a8b0233eb77378` | `a6aa50e0f2131d29…` |
 | `contracts/interfaces/ISwapPositionWrapper.sol` | listed | 44 | `ba951c771067fe971809469f513a2b4f097fab18` | `99b991e0a07a62b1…` |
-| `contracts/interfaces/Types.sol` | listed | 145 | `bbb7ba95e1b1bf8b2c1dfdb1da720d6902abdb20` | `1c57c9deda11aff6…` |
-| `contracts/lib/BucketBoundsLib.sol` | listed | 481 | `f5f6278feefc31e232a82fd008b37411e8221189` | `6a2724fb02fb9de7…` |
-| `contracts/lib/Errors.sol` | listed | 88 | `38d8090ec0489820bcd62d695ac59159a51e8e5a` | `d03baf3445ee039f…` |
-| `contracts/lib/OraclePokeLib.sol` | listed | 55 | `8d2240c8fa6076232cffb2d6caf5cc3c4c9adbea` | `f504e77bc21922a3…` |
-| `contracts/lib/PoolInternalsLib.sol` | listed | 289 | `0ed28e78686e2fd1b010b9f19cfddc2d37fc949d` | `4575e18525b332fd…` |
-| `contracts/lib/RateIndexLib.sol` | listed | 268 | `53e218c67c911a105a8be2d984ddefc300e72ec4` | `d63e5b56e81073e7…` |
-| `contracts/lib/SwapEvents.sol` | listed | 153 | `eda057ace1932fcf8ecf0c3610025767275122e3` | `c5f0ee839614ad7d…` |
-| `contracts/lib/SwapFormulas.sol` | listed | 1583 | `4bfc6dda1a65affc319e355f441f357d19639678` | `e8364b702a0fbc05…` |
-| `contracts/lib/Utils.sol` | listed | 1357 | `1564934e98a753bde6d7c9908aa876596fe5852f` | `d56a4f67bfd1baf5…` |
-| `contracts/lib/Views.sol` | listed | 834 | `128f6cd7803154bede6bd83b75e6fc4ad4fb4713` | `a845381cf4bf7962…` |
-| `contracts/lib/VirtualShareLib.sol` | listed | 542 | `887df9d93270793741d8aea4cb079bde6265a96a` | `3fc9811ed7cd8741…` |
-| `contracts/oracles/BaseRateAverageIndex/AaveBaseBorrowRateMinimum.sol` | listed | 31 | `c35b4f438617cf47b6e90906bd759e90777d23c3` | `cd65c72080808e48…` |
+| `contracts/interfaces/Types.sol` | listed | 153 | `4841a8a2433662af22155fa2c6eb6753c1601a8d` | `d37fc155b8ee4425…` |
+| `contracts/lib/BucketBoundsLib.sol` | listed | 579 | `041f64c99b536b77875b3a238e210fd0995cb9c6` | `af70656365aaceaf…` |
+| `contracts/lib/Errors.sol` | listed | 94 | `99f445017f2269b8559db84909fd6920e887de88` | `d133766557f1e463…` |
+| `contracts/lib/OraclePokeLib.sol` | listed | 75 | `50d8f018732057e03b83dcf16a1e4dbae5d1d34e` | `3cb9fd052efa41da…` |
+| `contracts/lib/PoolInternalsLib.sol` | listed | 404 | `9326557e6c956b798f5931a6da18b1fb8f860e90` | `06926ac2744529de…` |
+| `contracts/lib/RateIndexLib.sol` | listed | 272 | `473b9d1567fb1082d7bfa6d9ebec5ec0b5f784fb` | `38d64b3d728dda2d…` |
+| `contracts/lib/SwapEvents.sol` | listed | 156 | `878406e662778dd0b2f92312ff52f6b85215b585` | `9945e57c8ae978bb…` |
+| `contracts/lib/SwapFormulas.sol` | listed | 1450 | `cba33472ed9a0fec380a6cbb2291fcbe76539226` | `297e644c30cbbed3…` |
+| `contracts/lib/Utils.sol` | listed | 1365 | `903ff713ad7c0ec5126151e452a88af919054ce0` | `9cba33b27d3218fa…` |
+| `contracts/lib/Views.sol` | listed | 853 | `f24329060ffa70e720f52109250c99e8f420baa8` | `051144f8f2f50603…` |
+| `contracts/lib/VirtualShareLib.sol` | listed | 783 | `93e282fbcc471118a9b1922e0110ba9f1b95f221` | `5a3abc1edf6a0d42…` |
+| `contracts/oracles/BaseRateAverageIndex/AaveBaseBorrowRateMinimum.sol` | listed | 48 | `f27563a78e23de4c46722262e0e5ac86669eec38` | `64f8c8fb0024d681…` |
 | `contracts/oracles/BaseRateAverageIndex/IBaseRateMinimum.sol` | listed | 4 | `b242cc399c3ad28697ffda86772ca11c3654bce8` | `5401929740ab59ea…` |
-| `contracts/oracles/BaseRateAverageIndex/IndexBaseRateV1.sol` | listed | 285 | `571c835feda6f422cbad3405eac5a8758cec24e3` | `e6b3b9961dcc4e4b…` |
-| `contracts/oracles/BaseTimelockedOracle.sol` | listed | 692 | `783d26dd81a02b45fa66f8df13db52c3fe661f54` | `5a152802912580c2…` |
-| `contracts/oracles/RiskRateOracle.sol` | listed | 156 | `52c47902551352fae3254325170136b840fcd279` | `c3739bd59eb3252d…` |
-| `contracts/oracles/adapters/ChainlinkAdapter.sol` | listed | 82 | `27d9ef5bcf43588331051698af2f678d10cd7777` | `579382d8c404f567…` |
-| `contracts/oracles/adapters/PythAdapter.sol` | listed | 82 | `513a50ac2cc6ee59199d445a76a5358ba78f4962` | `f22f6ddfa711cc8e…` |
-| `contracts/oracles/cumulativeIndex/AbstractCumulativeIndex.sol` | listed | 25 | `60f3ddc40d198d26a32544be9906e28672920711` | `7d75c8a8b1ad96c3…` |
-| `contracts/oracles/cumulativeIndex/CumulativeIndexBorrowAave.sol` | listed | 27 | `5f969e6be51e4282e206840abe014ae2aae8ecbc` | `0451034bc849ec21…` |
-| `contracts/oracles/wrappers/BaseUpgradableOracleWrapper.sol` | listed | 196 | `abba3bcdcdb5cc187151d3160c1e1292a1fedd09` | `458ef8a03137d671…` |
+| `contracts/oracles/BaseRateAverageIndex/IndexBaseRateV1.sol` | listed | 288 | `35bca898c9d942ae40bb48b126479f966b48b288` | `226e40da13086082…` |
+| `contracts/oracles/BaseTimelockedOracle.sol` | listed | 696 | `6a7d648bed814c60fd4256faf394601983fd5f3d` | `509bcfa0770e6fa0…` |
+| `contracts/oracles/RiskRateOracle.sol` | listed | 156 | `d2d6664c614074be01513433ab1a6dd80a1cf910` | `89fa0f3850c16908…` |
+| `contracts/oracles/adapters/ChainlinkAdapterV0.sol` | listed | 88 | `12aa48a594d9d5c163cf6d056a00964f84b7e31d` | `2ee1df1a2df3de3a…` |
+| `contracts/oracles/adapters/PythAdapter.sol` | listed | 88 | `422d22db8571b571bf89498a3efe4d00066bedae` | `9062eebf9943a4e2…` |
+| `contracts/oracles/cumulativeIndex/AbstractCumulativeIndex.sol` | listed | 23 | `e38ce4c782c3388d95f12f12792432a946a49679` | `cb2fc5a428392594…` |
+| `contracts/oracles/cumulativeIndex/CumulativeIndexBorrowAave.sol` | listed | 67 | `b4450f1718cb8583032fb0064da7bdb45fa7667a` | `a0a7ac1672e19ba3…` |
+| `contracts/oracles/wrappers/BaseUpgradableOracleWrapper.sol` | listed | 196 | `e5a618c786a7d167b3a7435628d61af14040a0fd` | `1a270623aab2c81e…` |
 | `contracts/oracles/wrappers/UpgradableRateOracle.sol` | listed | 37 | `8317536955e56aa9a9531ccc11ba13f76d7d4f6a` | `406bcd92bd9ca63a…` |
 | `contracts/oracles/wrappers/UpgradableSidedPremiumOracle.sol` | listed | 62 | `263878c133c45b5c277cb538852a901d22606cb9` | `8cbfdbac4dbff41c…` |
-| `contracts/oracles/wrappers/UpgradableTenorRateOracle.sol` | listed | 169 | `e786c675f090f37d39130bdb00f408d6e616685a` | `4e7e8180e8e8877d…` |
+| `contracts/oracles/wrappers/UpgradableTenorRateOracle.sol` | listed | 163 | `0f275c39b751d54cb0b875dd0fb6eda8cc0cfea9` | `1c9933f5b44033e9…` |

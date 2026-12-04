@@ -116,7 +116,7 @@ contract AuditOccupancyGasCapWithdrawDoS_Resolved is BaseTest {
             address(refO), address(fixedO), address(floatO), address(token),
             LEVERAGE, TERM, 0.01e18, 0.7e18, 0, true, 0, 0.05e18, NBUCK, BI,
             address(rpO), address(rpO), false, 1,
-            Types.RateConvention.Cumulative, address(0), type(uint256).max, type(uint256).max
+            Types.RateConvention.Cumulative, 0, false, address(0), type(uint256).max, type(uint256).max
         );
         _fund(incumbent, 100_000_000e6);
         vm.prank(incumbent);

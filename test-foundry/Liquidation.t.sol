@@ -18,15 +18,19 @@ import "../contracts/lib/SwapEvents.sol";
  *
  *         NOTE ON BUY_FIXED BUYER LIQUIDATION: the Hardhat suite (and this port's
  *         spec) nominally includes a buyer-side liquidation on the BUY_FIXED market.
- *         That scenario is unreachable under the Cumulative rate convention:
+ *         At this fixture's leverage (DEFAULT_LIQ_THRESHOLD = 0.95, i.e. L <= 1)
+ *         that scenario is unreachable under the Cumulative rate convention:
  *           - the BUY_FIXED buyer prefunds the full-term fixed leg at 1/leverage,
- *             so the accrued fixed obligation is strictly below collateral for the
- *             whole term, and
+ *             which at L <= 1 covers the whole term, so the accrued fixed
+ *             obligation stays below collateral, and
  *           - RateIndexLib clamps a Cumulative oracle reading up to the monotonic
  *             floor, so the derived floating leg can never go negative and add to
  *             the buyer's obligation.
+ *         At L > 1 (all live mainnet markets) the prefund covers only T/L of the
+ *         fixed leg and buyer-side liquidation IS reachable — see
+ *         test-foundry/fixedrate/FixedRateLoanBandFloor.t.sol.
  *         The Hardhat test silently this.skip()s in that configuration; here the
- *         behaviour is pinned explicitly by
+ *         L <= 1 behaviour is pinned explicitly by
  *         test_liquidateSwap_fixedMarketBuyer_notLiquidatableOnRateCrash.
  */
 contract LiquidationTest is BaseTest {
@@ -158,12 +162,13 @@ contract LiquidationTest is BaseTest {
 
     // ── 2. BUY_FIXED side: rate moves the other way ───────────────────
 
-    /// @notice Deterministic pin of the BUY_FIXED buyer-side behaviour: even under a
-    ///         maximal adverse floating move (rate crash to a deeply negative value),
-    ///         the buyer cannot be liquidated. The Cumulative convention clamps the
-    ///         index at its monotonic floor (floating leg >= 0) and the buyer's fixed
-    ///         obligation is fully prefunded at 1/leverage, so liquidateSwap reverts
-    ///         with E507 for the entire term. (See contract-level note; the Hardhat
+    /// @notice Deterministic pin of the BUY_FIXED buyer-side behaviour at L <= 1 (this
+    ///         fixture's 0.95): even under a maximal adverse floating move (rate crash
+    ///         to a deeply negative value), the buyer cannot be liquidated. The
+    ///         Cumulative convention clamps the index at its monotonic floor (floating
+    ///         leg >= 0) and at L <= 1 the 1/leverage prefund covers the full-term
+    ///         fixed obligation, so liquidateSwap reverts with E507 for the entire
+    ///         term. At L > 1 this does not hold (FixedRateLoanBandFloor.t.sol). (See contract-level note; the Hardhat
     ///         suite skipped rather than asserted this.)
     function test_liquidateSwap_fixedMarketBuyer_notLiquidatableOnRateCrash() public {
         bytes32 swapId = _buySwap(buyer1, fixedMarketId, NOTIONAL);

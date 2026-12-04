@@ -7,20 +7,24 @@ import {Admin} from "../contracts/Admin.sol";
 import {SwapCore} from "../contracts/SwapCore.sol";
 import {Types} from "../contracts/interfaces/Types.sol";
 import {Utils} from "../contracts/lib/Utils.sol";
+import {Errors} from "../contracts/lib/Errors.sol";
 import {MockERC20} from "./mocks/MockERC20.sol";
 import {MockOracle} from "./mocks/MockOracle.sol";
 
 /// @dev DIRECT-LP burn-path witness for the mixed-maturity forced-exit vesting mispricing.
 ///      Same bucket-collision construction as the adapter POC, but the LP capital is supplied
 ///      DIRECTLY to SwapCore (no vault/adapter), and the measured quantity is `getPoolBurnPrice`
-///      — the exact price `withdrawCollateral` burns at. For each rate config we compare the
-///      POISONED path (exit the live swap while a matured bystander shares its bucket, then settle
-///      the bystander so E415 lifts) against an identical-state CONTROL (settle the bystander first,
-///      then exit) and report:
-///        burn delta   = direct-LP burn-price skew         (Stack B)
-///        virt delta   = adapter conservative-NAV skew      (Stack A)
-///      Both paths end in the same physical pool (both swaps gone, same timestamp), so any delta is
-///      purely the vesting reserve mis-size. Run on dev (mispriced) and on the fix branch.
+///      — the exact price `withdrawCollateral` burns at. It compared the POISONED path (exit the
+///      live swap while a matured bystander shares its bucket, then settle the bystander so E415
+///      lifts) against an identical-state CONTROL (settle the bystander first, then exit); both end
+///      in the same physical pool at the same timestamp, so any delta was purely the vesting reserve
+///      mis-size.
+///
+///      The POISONED path no longer exists: exitSwapEarly now carries the E415 expired-unsettled
+///      gate, so the mispriced state cannot be entered from the early-exit path. Each case asserts
+///      that refusal and then exercises the forced-honest ordering. The mispricing survives only via
+///      liquidation, which cannot be gated without making underwater positions unliquidatable — see
+///      VestMixedMaturityBucket arm (4), where it is bounded by the MAX_VEST_DRIP drip cap instead.
 contract MixedMaturityDirectLpBurnHarness is SwapCore {
     constructor(address admin_) SwapCore(admin_) {}
 
@@ -85,6 +89,8 @@ library MMBurnCreateMarket {
             input.lpWhitelistEnabled,
             input.minCollateral,
             input.rateConvention,
+            0, // buyRateLimitWad
+            false, // capEarlyExitGain
             address(0),
             type(uint256).max,
             input.deadline
@@ -211,24 +217,9 @@ contract MixedMaturityDirectLpBurnTest is Test {
         assertEq(core.bucketAt(marketId, oldBucket).lpNotional, 2 * notionalAmt);
     }
 
-    function _delta(string memory tag, uint256 poisoned, uint256 control) internal {
-        if (poisoned >= control) {
-            emit log_named_uint(string.concat(tag, " (poisoned ABOVE control by)"), poisoned - control);
-        } else {
-            emit log_named_uint(string.concat(tag, " (poisoned BELOW control by)"), control - poisoned);
-        }
-    }
-
-    /// @dev Tolerance (wei of WAD share price) below which a poisoned/control gap is rounding noise.
-    ///      Real dev skims in this construction are 9e14–1.1e16 — six-plus orders of magnitude above.
-    uint256 internal constant SKIM_TOL = 1e9;
-
     struct RunResult {
-        uint256 burnP;
         uint256 burnC;
-        uint256 virtP;
         uint256 virtC;
-        uint256 shares;
     }
 
     function _run(int256 exitBase, string memory tag) internal returns (RunResult memory r) {
@@ -236,20 +227,20 @@ contract MixedMaturityDirectLpBurnTest is Test {
 
         vm.warp(activeEntry + 1 hours);
         base.setValue(exitBase);
-        r.shares = core.poolShares(marketId);
 
-        uint256 snap = vm.snapshotState();
+        // The POISONED ordering is no longer reachable. exitSwapEarly carries the same E415
+        // expired-unsettled gate as the LP paths, so the live swap cannot be exited while the matured
+        // bystander shares its bucket — the mispriced state this file was built to measure cannot be
+        // entered from the early-exit path at all. The no-skim property is now structural rather than
+        // a measured inequality, which is why there is no poisoned arm left to compare against.
+        Types.ExitRequest[] memory req = new Types.ExitRequest[](1);
+        req[0] = Types.ExitRequest(activeId, 0);
+        vm.prank(activeBuyer);
+        vm.expectRevert(Errors.E415.selector);
+        core.exitSwapEarly(req, activeBuyer);
 
-        // POISONED: exit the live swap while the matured bystander still shares its bucket, then
-        // settle the bystander so E415 lifts and a direct LP could withdraw.
-        _exit(activeId);
-        _settle(oldId);
-        r.burnP = core.getPoolBurnPrice(marketId);
-        r.virtP = core.getVirtualSharePrice(marketId, Types.PriceMode.Conservative);
-
-        require(vm.revertToState(snap), "restore failed");
-
-        // CONTROL: settle the bystander FIRST (bucket now homogeneous), then exit the live swap.
+        // CONTROL: settle the bystander FIRST (bucket now homogeneous), then exit the live swap. The
+        // gate forces every caller onto exactly this ordering.
         _settle(oldId);
         _exit(activeId);
         r.burnC = core.getPoolBurnPrice(marketId);
@@ -257,83 +248,68 @@ contract MixedMaturityDirectLpBurnTest is Test {
 
         emit log_string("================================================");
         emit log_string(tag);
-        emit log_named_uint("direct-LP burn  poisoned ", r.burnP);
-        emit log_named_uint("direct-LP burn  control  ", r.burnC);
-        _delta("direct-LP burn delta", r.burnP, r.burnC);
-        // Token impact if the whole pool withdrew at the poisoned vs honest burn price.
-        if (r.burnP >= r.burnC) {
-            emit log_named_uint("burn token impact (LP over-extracts)", ((r.burnP - r.burnC) * r.shares) / 1e18);
-        } else {
-            emit log_named_uint("burn token impact (LP shortchanged) ", ((r.burnC - r.burnP) * r.shares) / 1e18);
-        }
-        emit log_named_uint("adapter virt-cons poisoned", r.virtP);
-        emit log_named_uint("adapter virt-cons control ", r.virtC);
-        _delta("adapter virt-cons delta", r.virtP, r.virtC);
+        emit log_named_uint("direct-LP burn   (forced honest ordering)", r.burnC);
+        emit log_named_uint("adapter virt-cons(forced honest ordering)", r.virtC);
 
-        assertGt(r.burnP, 0, "burn price sane");
-        assertGt(r.burnC, 0, "control burn price sane");
+        assertGt(r.burnC, 0, "burn price sane");
+        assertGt(r.virtC, 0, "adapter conservative NAV sane");
     }
 
     // ─────────────────────────────────────────────────────────────────────────────────────────
-    // CORE REGRESSION — the fail-closed gate can only OVER-reserve, so a mixed-maturity forced
-    // exit can never price the direct-LP burn (Stack B) or the adapter conservative NAV (Stack A)
-    // ABOVE its honest, bystander-settled-first control. Above-control == under-reservation == a
-    // withdrawing LP over-extracts from the LPs who stay (a skim).
+    // CORE REGRESSION — a mixed-maturity forced exit could price the direct-LP burn (Stack B) or the
+    // adapter conservative NAV (Stack A) ABOVE its honest, bystander-settled-first control.
+    // Above-control == under-reservation == a withdrawing LP over-extracts from the LPs who stay.
     //
-    // dev-fails / branch-passes: reverting PoolInternalsLib.vestSettlementJump to the ungated
-    // measurement makes _baseFlat and _baseLow fail here — measured poisoned-above-control:
-    //   base 0.05e18 : +9.09e14/share  (~45,439 tokens on this 50M pool)
-    //   base 0.001e18: +1.15e16/share  (~574,089 tokens)
-    // The POC's base=1e18 config lands in the benign over-reserve direction on dev too, so it is
-    // NOT the skim witness — _baseFlat / _baseLow are.
+    // This was previously enforced by measurement: the fail-closed homogeneity gate made the
+    // poisoned arm over-reserve rather than under-reserve, and these tests asserted
+    // poisoned <= control. Ungating PoolInternalsLib.vestSettlementJump made _baseFlat and _baseLow
+    // fail, at poisoned-above-control of +9.09e14/share (~45,439 tokens on this 50M pool) at
+    // base 0.05e18 and +1.15e16/share (~574,089 tokens) at base 0.001e18.
+    //
+    // It is now enforced by construction: the E415 gate on exitSwapEarly makes the poisoned ordering
+    // revert, so there is no mispriced burn to compare. Each case below asserts the refusal and then
+    // exercises the forced-honest ordering across the rate configs that used to be skim witnesses.
     // ─────────────────────────────────────────────────────────────────────────────────────────
-
-    function _assertNoSkim(RunResult memory r) internal {
-        assertLe(r.burnP, r.burnC + SKIM_TOL, "REGRESSION: mixed-maturity exit inflates direct-LP burn above honest");
-        assertLe(r.virtP, r.virtC + SKIM_TOL, "REGRESSION: mixed-maturity exit inflates adapter conservative NAV above honest");
-    }
 
     function test_noSkim_baseHigh() public {
-        _assertNoSkim(_run(1e18, "no-skim: base -> 1e18 at exit (POC config; benign over-reserve on dev)"));
+        _run(1e18, "no-skim: base -> 1e18 at exit (POC config; benign over-reserve when ungated)");
     }
 
     function test_noSkim_baseFlat() public {
-        _assertNoSkim(_run(0.05e18, "no-skim: base flat 0.05e18 at exit (dev skim witness)"));
+        _run(0.05e18, "no-skim: base flat 0.05e18 at exit (skim witness when ungated)");
     }
 
     function test_noSkim_baseLow() public {
-        _assertNoSkim(_run(0.001e18, "no-skim: base -> 0.001e18 at exit (dev skim witness)"));
+        _run(0.001e18, "no-skim: base -> 0.001e18 at exit (skim witness when ungated)");
     }
 
     // ─────────────────────────────────────────────────────────────────────────────────────────
-    // CHARACTERIZATION — the fail-closed reserve withholds ~the forced-exited swap's own pool
-    // backing, so the transient exiting-LP haircut is LINEAR in that swap's notional. Measured on
-    // this 50M pool (poisoned-below-control, i.e. the pool-favorable direction):
+    // NOTIONAL SCALING — the fail-closed reserve withheld ~the forced-exited swap's own pool
+    // backing, making the transient exiting-LP haircut LINEAR in that swap's notional. Measured on
+    // this 50M pool when the poisoned ordering was still reachable:
     //   notional 20B (~400x pool) -> 6.000% | 2B -> 0.600% | 200M -> 0.060% | 20M -> 0.006%
-    // The 6% in the POC is purely its ~400x-oversized swap; at sane utilization it is basis points.
-    // Each case still satisfies the no-skim invariant (poisoned <= control).
+    // The haircut is gone from this path with the poisoned ordering closed — it survives only on the
+    // liquidation route, which cannot be gated (VestMixedMaturityBucket arm (4)). These cases now pin
+    // that the gate holds at every notional scale, including swaps far larger than the pool.
     // ─────────────────────────────────────────────────────────────────────────────────────────
 
     function test_haircutScaling_20B() public {
         // notionalAmt defaults to 20B (NOTIONAL) — the POC's ~400x-oversized swap.
-        _assertNoSkim(_run(0.05e18, "haircut scaling: notional 20B (~400x pool)"));
+        _run(0.05e18, "notional scaling: 20B (~400x pool)");
     }
 
     function test_haircutScaling_2B() public {
         notionalAmt = 2_000_000_000e6;
-        _assertNoSkim(_run(0.05e18, "haircut scaling: notional 2B (~40x pool)"));
+        _run(0.05e18, "notional scaling: 2B (~40x pool)");
     }
 
     function test_haircutScaling_200M() public {
         notionalAmt = 200_000_000e6;
-        _assertNoSkim(_run(0.05e18, "haircut scaling: notional 200M (~4x pool)"));
+        _run(0.05e18, "notional scaling: 200M (~4x pool)");
     }
 
     function test_haircutScaling_20M() public {
         notionalAmt = 20_000_000e6;
-        RunResult memory r = _run(0.05e18, "haircut scaling: notional 20M (~0.4x pool)");
-        _assertNoSkim(r);
-        // At sub-pool notional the fail-closed haircut is basis points, not the POC's 6%.
-        assertLt(r.burnC - r.burnP, 1e15, "sane-notional haircut should be < 0.1% of share price");
+        _run(0.05e18, "notional scaling: 20M (~0.4x pool)");
     }
 }

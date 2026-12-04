@@ -29,15 +29,6 @@ contract UpgradableTenorRateOracle is BaseUpgradableOracleWrapper, IRateOracle, 
     ///      read. See `ICompoundedTenorQuote`.
     bool private immutable _isCompoundedQuote;
 
-    /// @dev Base-rate observation-ring identity, frozen at construction from the initial downstream
-    ///      (`address(0)` when the downstream advertises none — e.g. a non-ring oracle). The wrapper
-    ///      advertises this for its entire life; `_validateDownstreamHealth` check (D) rejects any
-    ///      upgrade whose downstream resolves to a different ring, so the shared-ring relationship a
-    ///      market pair validated at creation (`Utils.probeOraclesForMarketCreation`, E615) can never
-    ///      be broken by a later retarget — and the answer never depends on a live (possibly dead)
-    ///      downstream read. See `ISharedRingBaseRate`.
-    address private immutable _baseRateRing;
-
     /// @notice Numeric-domain profile: the `RateConvention` of the markets this wrapper serves,
     ///         declared by the deployer and frozen for the wrapper's life. Consumers of a
     ///         Cumulative market reject negative projected base rates outright
@@ -67,11 +58,6 @@ contract UpgradableTenorRateOracle is BaseUpgradableOracleWrapper, IRateOracle, 
     ///      The quote type must stay constant while the wrapper backs live swaps (see check (C) in
     ///      `_validateDownstreamHealth`).
     error CompoundedQuoteMismatch();
-    /// @dev A queued downstream resolves to a different base-rate observation ring than the one frozen
-    ///      at construction. The ring must stay constant while the wrapper backs live swaps so the
-    ///      shared-ring relationship a market pair validated at creation (E615) cannot be broken by a
-    ///      retarget (see check (D) in `_validateDownstreamHealth`).
-    error RingIdentityMismatch();
 
     constructor(
         uint256 _defaultTenorSeconds,
@@ -89,8 +75,6 @@ contract UpgradableTenorRateOracle is BaseUpgradableOracleWrapper, IRateOracle, 
         // so check (C) inside `_validateDownstreamHealth` compares the initial downstream against this
         // frozen value (trivially equal at construction) and against it on every later upgrade.
         _isCompoundedQuote = _compoundedFlag(_downstream);
-        // Freeze the base-rate ring identity from the initial downstream (see `_baseRateRing`).
-        _baseRateRing = _ringOf(_downstream);
         // Enforce the same read/batch-length health invariant at deployment that
         // `activateDownstream` enforces on upgrades. Runs after `defaultTenorSeconds`
         // is set because the probe depends on it.
@@ -167,14 +151,14 @@ contract UpgradableTenorRateOracle is BaseUpgradableOracleWrapper, IRateOracle, 
         return _isCompoundedQuote;
     }
 
-    /// @notice The base-rate observation-ring identity this wrapper advertises, frozen at construction
-    ///         from the initial downstream (see `_baseRateRing`). A downstream upgrade cannot change it
-    ///         — `_validateDownstreamHealth` check (D) rejects a candidate resolving to a different ring
-    ///         — so the shared-ring relationship a market pair validated at creation (E615) is stable
-    ///         for the life of every swap this wrapper backs, and never depends on a live (possibly
-    ///         unhealthy) downstream read. See `ISharedRingBaseRate`.
+    /// @notice The base-rate observation-ring identity of the CURRENT downstream (`address(0)` when
+    ///         it advertises none). Forwarded live, not frozen: a downstream retarget moves this
+    ///         wrapper onto the new ring, and `createMarket`'s shared-ring gate (E615) therefore
+    ///         checks the topology as it actually is. Ring continuity across a retarget is an
+    ///         operational rule, not a wrapper invariant — see `_validateDownstreamHealth`.
+    ///         See `ISharedRingBaseRate`.
     function baseRateRing() external view returns (address) {
-        return _baseRateRing;
+        return _ringOf(downstream);
     }
 
     /// @inheritdoc IRateOracle
@@ -297,19 +281,17 @@ contract UpgradableTenorRateOracle is BaseUpgradableOracleWrapper, IRateOracle, 
             revert CompoundedQuoteMismatch();
         }
 
-        // (D) Base-rate ring continuity. A market pair validates at creation that its fixed and
-        //     floating base oracles resolve to ONE shared observation ring (E615), the invariant that
-        //     keeps the compounded quote ≥ the raw quote and the paired position loss-making.
-        //     A downstream retarget to a different ring would let this wrapper begin serving quotes
-        //     from a history that can diverge from its pair's, re-opening the inversion — so the new
-        //     downstream must resolve to the same ring frozen at construction (`_baseRateRing`).
-        //     Comparing against the frozen value, not a live read of the outgoing downstream, means
-        //     recovery from a fully dead (reverting) downstream is never blocked. Skipped at
-        //     construction / `setRequiredTenors` (called with the current downstream, already
-        //     consistent by construction), same as check (C).
-        if (newDownstream != downstream && _ringOf(newDownstream) != _baseRateRing) {
-            revert RingIdentityMismatch();
-        }
+        // Ring identity is deliberately NOT gated here. A market pair must read ONE shared
+        //     observation ring (E615: it keeps the compounded quote ≥ the raw quote, so the paired
+        //     position is loss-making — H-02). An earlier revision froze the initial downstream's
+        //     ring in the wrapper and rejected any other at activation, which made the retarget
+        //     path unusable for its main purpose: a replacement ring (e.g. a different TWAR window)
+        //     is a new address by construction. The wrapper cannot tell "my pair moved with me"
+        //     from "my pair was left behind", so the pair invariant is enforced where both sides are
+        //     visible — at market creation, against the LIVE ring each wrapper forwards — and kept
+        //     across retargets by the owner: queue the compounded ring and its raw view on the fixed
+        //     and floating wrappers together, and activate both under the emergency-cutoff bracket
+        //     so no block reads two rings. See tasks/README.md "Retargeting a base-rate ring pair".
     }
 
     /// @dev Reads the compounded-quote capability defaulting to `false` when unimplemented —

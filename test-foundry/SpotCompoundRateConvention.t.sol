@@ -53,6 +53,8 @@ contract SpotCompoundRateConventionTest is BaseTest {
             false, // lpWhitelistEnabled
             1, // minCollateral
             Types.RateConvention.SpotCompoundRate,
+            0, // buyRateLimitWad
+            false, // capEarlyExitGain
             address(0), // expectedFeeToken
             0, // maxFeeAmount
             type(uint256).max // deadline
@@ -79,6 +81,8 @@ contract SpotCompoundRateConventionTest is BaseTest {
             false,
             1,
             Types.RateConvention.SpotRate,
+            0, // buyRateLimitWad
+            false, // capEarlyExitGain
             address(0), // expectedFeeToken
             0, // maxFeeAmount
             type(uint256).max // deadline
@@ -264,6 +268,8 @@ contract SpotCompoundRateConventionTest is BaseTest {
             false,
             1,
             Types.RateConvention.SpotCompoundRate,
+            0, // buyRateLimitWad
+            false, // capEarlyExitGain
             address(0), // expectedFeeToken
             0, // maxFeeAmount
             type(uint256).max // deadline
@@ -293,6 +299,8 @@ contract SpotCompoundRateConventionTest is BaseTest {
             false,
             1,
             Types.RateConvention.SpotCompoundRate,
+            0, // buyRateLimitWad
+            false, // capEarlyExitGain
             address(0), // expectedFeeToken
             0, // maxFeeAmount
             type(uint256).max // deadline

@@ -281,6 +281,58 @@ contract SeasonedUtilFeeTest is BaseTest {
         assertApproxEqRel(feeRefillSeasoned, feeSeasoned10C, 0.02e18, "refill seasons back to the 10C fee");
     }
 
+    // ── 6b. The withdraw leg's gotcha-15 ordering, pinned directly ───────────
+
+    /// @notice The burn folds the EMA on the PRE-withdrawal total and only then ratchets down to the
+    ///         post-withdrawal pool (contracts/CLAUDE.md gotcha 15). That body now lives in
+    ///         `VirtualShareLib.withdraw`, not SwapCore, and the discipline is by-convention with no
+    ///         compile-time enforcement — so this reads `utilAcc` straight after a burn and pins which
+    ///         total was folded.
+    ///
+    ///         Tests 6 and 7 do NOT cover this. Both advance a full window first, where
+    ///         `projectUtilAvg` returns spot verbatim and the ratchet clamps to the same value under
+    ///         either ordering — an accrual moved below the mutation would still pass them. The
+    ///         discriminating state is: EMA below spot (unseasoned), a PARTIAL window elapsed, and a
+    ///         burn small enough that the ratchet does not bind and mask the difference. The positive
+    ///         control asserts exactly that the two orderings disagree here before pinning which one
+    ///         shipped.
+    function test_withdraw_accruesOnPreMutationTotal() public {
+        vm.warp(1_700_000_000);
+        _seedSeasoned(lp1, fixedMarketId, BASE_DEPOSIT); // EMA = C, total = C
+
+        // Lift spot above the EMA without aging it: the supply hook folds on the pre-deposit total.
+        _supplyCollateral(lp2, fixedMarketId, BASE_DEPOSIT); // EMA = C, total = 2C
+
+        // A PARTIAL window — the full-window branch is what makes tests 6/7 blind here.
+        _advanceTime(WINDOW / 2);
+        vm.roll(block.number + 1);
+
+        (uint256 emaBefore, uint64 lastBefore) = swapCore.utilAcc(fixedMarketId);
+        (, uint256 totalBefore, ) = _getPoolMetrics(fixedMarketId);
+        assertLt(emaBefore, totalBefore, "positive control: EMA must lag spot, or both orderings agree");
+
+        // Small relative to the deposit, so the post-burn total stays above the projected EMA.
+        uint256 burnAmount = BASE_DEPOSIT / 5;
+        vm.prank(lp2);
+        swapCore.withdrawCollateral(fixedMarketId, burnAmount, lp2, lp2, 0, 0);
+
+        (uint256 emaAfter, uint64 lastAfter) = swapCore.utilAcc(fixedMarketId);
+        (, uint256 totalAfter, ) = _getPoolMetrics(fixedMarketId);
+
+        uint256 onPre = SwapFormulas.projectUtilAvg(emaBefore, lastBefore, totalBefore, WINDOW, block.timestamp);
+        uint256 onPost = SwapFormulas.projectUtilAvg(emaBefore, lastBefore, totalAfter, WINDOW, block.timestamp);
+        uint256 expected = onPre < totalAfter ? onPre : totalAfter;
+        uint256 wrongOrder = onPost < totalAfter ? onPost : totalAfter;
+
+        // Without this the assertion below is vacuous: in the regimes tests 6/7 exercise, the two
+        // orderings land on the same number and a reordered accrual would go unnoticed.
+        assertTrue(expected != wrongOrder, "positive control: the two orderings must disagree here");
+
+        assertEq(emaAfter, expected, "EMA folded the PRE-withdrawal total, then ratcheted to post");
+        assertEq(uint256(lastAfter), block.timestamp, "accrual re-anchored to now");
+        assertLe(emaAfter, totalAfter, "the ratchet never leaves the EMA above the post-burn pool");
+    }
+
     // ── 7. Settlement-loss re-seasoning: a deposit after a pool loss must ────
     //      re-season from the reduced pool, not the stale-high EMA ────────────
 

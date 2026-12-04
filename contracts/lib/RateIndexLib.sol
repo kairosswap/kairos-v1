@@ -28,7 +28,10 @@ library RateIndexLib {
 
     /// @dev Packed snapshot: real timestamp + index value in a single storage slot.
     ///      uint48 timestamp is good until year ~8.9 million.
-    ///      uint208 index supports values up to ~4.1e62 (INITIAL_INDEX is 1e27 ≈ 2^90).
+    ///      uint208 index caps values at ~4.1e62 (INITIAL_INDEX is 1e27 ≈ 2^90). That cap is an
+    ///      ENFORCED invariant, not an assumption: SwapFormulas.MAX_INDEX carries it and every
+    ///      producer of an index checks it (readCumulativeIndex here, and the compound derivation
+    ///      in SwapFormulas), so the casts below can never truncate.
     struct Snapshot {
         uint48 timestamp;
         uint208 indexValue;
@@ -41,8 +44,8 @@ library RateIndexLib {
         mapping(address => Types.RateConvention) conventions;      // convention per oracle
         mapping(address => int256) cumulativeRateTime;             // additive rate·time accumulator for SpotRate/SpotCompoundRate (WAD·seconds)
         mapping(address => uint256) lastAppendTime;                // original timestamp of the latest append (anchor for dedup window — does NOT roll forward on overwrite)
-        mapping(address => bool) pokeable;                         // ERC-165 IPokeable probe result per oracle — set/read by OraclePokeLib
-        mapping(address => uint256) lastPokes;                     // last block.timestamp an oracle was poked — set/read by OraclePokeLib
+        mapping(address => bool) pokeable;                         // RETIRED cache (OraclePokeLib now probes live) — kept for storage layout, never read or written
+        mapping(address => uint256) lastPokes;                     // last block.timestamp an oracle was considered (probed / poked) — set/read by OraclePokeLib
     }
 
     /// @notice Emitted when a `Cumulative` oracle reported an index below the last
@@ -83,8 +86,7 @@ library RateIndexLib {
 
         if (convention == Types.RateConvention.Cumulative) {
             // Always read live for Cumulative — the source index can move intra-block.
-            (uint256 ci, bool isValid) = ICumulativeRateOracle(oracle).getCumulativeIndex();
-            if (!isValid || ci == 0) revert Errors.E606();
+            uint256 ci = readCumulativeIndex(oracle);
 
             // Enforce the monotonic-non-decreasing invariant that RateConvention.Cumulative
             // promises: a reading below the last recorded index is clamped up to that floor,
@@ -101,6 +103,10 @@ library RateIndexLib {
             // The time-advanced branch keeps snapshot density consistent for historical
             // resolution: a quiet oracle that hasn't moved still gets a snapshot when called
             // on a new block, so `getIndexAt` interpolations have a tight bracketing pair.
+            // The skip branch is not a hole in the MAX_INDEX invariant: `floor` is a previously
+            // stored index and therefore already bounded, so `ci == floor` implies `ci` is in
+            // range. An out-of-range reading always has `valueChanged == true` — and would have
+            // reverted in readCumulativeIndex above regardless.
             bool valueChanged = ci != floor;
             bool timeAdvanced = block.timestamp > index.lastUpdates[oracle];
             if (valueChanged || timeAdvanced) {
@@ -112,6 +118,8 @@ library RateIndexLib {
         }
 
         // SpotRate / SpotCompoundRate: CRT depends on elapsed time, so elapsed==0 is a true no-op.
+        // The oracle is not read here, so a validity change (e.g. a wrapper cutoff) applies
+        // once the timestamp advances.
         uint256 elapsed = block.timestamp - index.lastUpdates[oracle];
         if (elapsed == 0) return index.indices[oracle];
 
@@ -166,6 +174,8 @@ library RateIndexLib {
      * @dev For Cumulative: reads initial index from oracle.
      *      For SpotRate/SpotCompoundRate: starts at INITIAL_INDEX (1e27).
      *      No-op if the oracle has already been initialized (validates convention matches).
+     *      The first call permanently binds `convention` to the oracle address. SpotRate and
+     *      SpotCompoundRate pass the same `getRate()` probe, so either can claim a fresh spot oracle.
      */
     function initialize(RateIndex storage index, address oracle, Types.RateConvention convention) public {
         _initialize(index, oracle, convention);
@@ -178,9 +188,7 @@ library RateIndexLib {
 
             uint256 initialIndex;
             if (convention == Types.RateConvention.Cumulative) {
-                (uint256 ci, bool isValid) = ICumulativeRateOracle(oracle).getCumulativeIndex();
-                if (!isValid || ci == 0) revert Errors.E606();
-                initialIndex = ci;
+                initialIndex = readCumulativeIndex(oracle);
             } else {
                 // SpotRate / SpotCompoundRate: validate oracle, start at INITIAL_INDEX
                 (, bool isValid) = IRateOracle(oracle).getRate();
@@ -368,8 +376,11 @@ library RateIndexLib {
         uint256 virtualTs,
         uint256 virtualIdx
     ) public view returns (uint256) {
-        // Mirror the uint208 packing `_appendSnapshot` applies to the virtual point.
-        virtualIdx = uint256(uint208(virtualIdx));
+        // The virtual point carries the same MAX_INDEX bound every producer enforces, keeping this
+        // helper's "bit-equivalent to update() + getIndexAt" contract true at the edge: a view must
+        // not resolve an index the state-changing path refuses. Backstop — both callers source
+        // `virtualIdx` from a bounded producer.
+        SwapFormulas.requireIndexInRange(virtualIdx);
 
         Snapshot[] storage snaps = index.snapshots[oracle];
         uint256 len = snaps.length;
@@ -421,6 +432,19 @@ library RateIndexLib {
 
     // ============ Internal Helpers ============
 
+    /// @notice The ONE read of a Cumulative source: fetch, validate, and bound.
+    /// @dev Every Cumulative index in the protocol enters through here — `update`, `_initialize`,
+    ///      and `Utils.getFreshIndex` — so MAX_INDEX holds on both the state path and the view
+    ///      path without each consumer carrying its own guard. Unlike the derived conventions
+    ///      there is no computation to attach the bound to: the source value IS the index, so the
+    ///      read itself is the only chokepoint.
+    function readCumulativeIndex(address oracle) internal view returns (uint256 ci) {
+        bool isValid;
+        (ci, isValid) = ICumulativeRateOracle(oracle).getCumulativeIndex();
+        if (!isValid || ci == 0) revert Errors.E606();
+        SwapFormulas.requireIndexInRange(ci);
+    }
+
     /// @dev Append a snapshot with anchored dedup.
     ///      Dedups (overwrites the last slot in place) only when `ts` is within
     ///      MIN_SNAPSHOT_GAP of the ORIGINAL append time recorded in `lastAppendTime`,
@@ -434,6 +458,10 @@ library RateIndexLib {
         uint256 ts,
         uint256 val
     ) private {
+        // Backstop, so the uint208 casts below are locally provable rather than provable only by
+        // tracing every call path. Rationale: SwapFormulas.MAX_INDEX.
+        SwapFormulas.requireIndexInRange(val);
+
         Snapshot[] storage snaps = index.snapshots[oracle];
         uint256 len = snaps.length;
         uint256 anchor = index.lastAppendTime[oracle];

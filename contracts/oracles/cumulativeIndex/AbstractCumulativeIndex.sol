@@ -6,7 +6,7 @@ import { ICumulativeRateOracle, IOracleMetadata } from "../../interfaces/Externa
 
 /// @title AbstractCumulativeIndex
 /// @notice Base contract for cumulative index oracle adapters.
-///         Provides shared boilerplate: description storage and setReferenceRate no-op.
+///         Provides shared boilerplate: description storage and ERC-165 advertisement.
 ///         Children must implement getCumulativeIndex() and decimals().
 /// @dev Inherits ERC165 and advertises both IOracleMetadata and ICumulativeRateOracle
 ///      (UpgradableCumulativeRateOracle's _requireDownstreamInterface() gates on
@@ -26,10 +26,6 @@ abstract contract AbstractCumulativeIndex is ERC165, ICumulativeRateOracle {
 
     function description() external view returns (string memory) {
         return _description;
-    }
-
-    function setReferenceRate(int256) external {
-        // No-op — cumulative index is read from an external protocol, not settable
     }
 
     /// @inheritdoc ERC165

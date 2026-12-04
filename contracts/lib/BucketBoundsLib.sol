@@ -14,9 +14,11 @@ import { Math } from "@openzeppelin/contracts/utils/math/Math.sol";
  *         bucket's value boxes alone, with no member enumeration.
  *
  * @dev WHY. `SwapFormulas.calculateBucketUnrealizedPnL` values a bucket as one weighted position
- *      and clamps ONCE against aggregate collateral. Clamping is nonlinear, so opposite-sign
- *      member PnLs can net before an individual clamp is applied — the aggregate mark can under-
- *      or over-state the realizable sum while every member is active. Rather than reconstruct the
+ *      and clamps ONCE against aggregate collateral. Clamping is nonlinear, so the aggregate mark
+ *      can under- or over-state the realizable sum while every member is active, two ways:
+ *      opposite-sign member PnLs net before an individual clamp is applied, and even same-sign
+ *      members share collateral headroom (one member past its own cap borrows another's unused
+ *      cap under the aggregate clamp). Rather than reconstruct the
  *      exact sum (impossible from aggregates; O(members) to enumerate), this library brackets it:
  *
  *          trueSum ∈ [lower, upper],   lower = pnlLo − gainOvershoot − liqExt − dust
@@ -40,7 +42,9 @@ import { Math } from "@openzeppelin/contracts/utils/math/Math.sol";
  *      - memberPnlRange values the box CORNERS of (rate, index, fee, entryTime) — the fee axis is
  *        the merged member (utilFee + riskPremium) sum — through
  *        the SAME audited body the netted mark uses (calculateBucketUnrealizedPnL on a synthetic
- *        single-profile bucket holding the whole notional, uncapped). Corner evaluation is valid
+ *        single-profile bucket holding the whole notional, uncapped), except that a zero-elapsed
+ *        corner prices its index's realized growth over 1s rather than skipping it (see
+ *        SwapFormulas.calculateBucketPnLCornerRange). Corner evaluation is valid
  *        because each leg is componentwise-monotone in the boxed variables (rate/fee: linear;
  *        index: monotone in the ratio, Cumulative cross-term sign-aligned since the projected rate
  *        is gated non-negative; entryTime: monotone on each SIDE of the maturity kink). The
@@ -94,7 +98,23 @@ library BucketBoundsLib {
     ///         occupancy ceiling ((MAX_ACTIVE_WINDOWS+1) windows × NUM_RATE_BANDS = 7×9 uniform
     ///         across conventions), and that ceiling requires the attacker to hold near-threshold
     ///         positions in every bucket; cheap spam widens only by its own negligible collateral.
-    ///         Regression: DustBucketShortCircuit.t.sol.
+    ///         The permissionless-exit leak check (VirtualShareLib.withdraw) does not count that
+    ///         width: a vault exit forfeits at most its slice of it, the discount a direct burn takes
+    ///         too, whereas at 1 ppm of the exit a couple of dust swaps would otherwise close the
+    ///         exit for their whole term.
+    ///         The same exemption extends to the forced-exit LIQUIDATION-GAP signal, and that is the
+    ///         less obvious half. A dust bucket prices at −poolBacking on BOTH legs, so its
+    ///         contribution cancels out of `accruedLower` and adds nothing to `fairSpread`: a gap
+    ///         living entirely in dust buckets is invisible to the accrued-lower-vs-fair-upper
+    ///         comparison in VirtualShareLib._requireForcedExitOpen, where the pre-bracket guard
+    ///         (an exact-mark comparison, with no dust short-circuit) would have fired. The
+    ///         `capBinds` signal was already dust-blind, so nothing now sees dust. Accepted on the
+    ///         same terms as the leak exemption and bounded by the same quantity — the pending
+    ///         recovery a dust bucket can hide is its own backing, ≤ 2 × totalCollateral/1e6 per
+    ///         bucket — and closing it would re-shut the exit the dust hatch exists to keep open.
+    ///         If the aggregate ever needs bounding, `poolBounds` already returns `dustWidth` and
+    ///         _requireForcedExitOpen already receives it on BurnQuote.
+    ///         Regression: DustBucketShortCircuit.t.sol, MarketAdapterDustHatch.t.sol.
     uint256 internal constant DUST_BUCKET_DIVISOR = 1e6;
     /// @notice Corner-enumeration cap — set to the 4-dimension maximum (2^4 = 16), so the fallback is
     ///         unreachable on corner count and EVERY bucket takes the exact tight path. The four box
@@ -122,13 +142,20 @@ library BucketBoundsLib {
     ///         added (or the fee axis is re-split), the fallback re-engages instead of silently
     ///         doubling enumeration cost — the doubling the occupancy gas gates cannot absorb.
     uint256 internal constant MAX_CORNERS = 16;
-    /// @notice Per-scan budget for Chebyshev mass-cap applications (each applied cap costs one
-    ///         extra clamped dual enumeration). Skipping past the budget is always sound — the
-    ///         bucket keeps the full-box bracket — so this is a pure gas valve: it hard-bounds
-    ///         the adversarial worst case (an attacker staging the mass-cap shape in all 63
-    ///         sub-buckets) at budget × ΔE against the EIP-7825 per-transaction cap, while honest
-    ///         books (a handful of cap-bound buckets at a time) never hit it.
+    /// @notice Per-scan budgets for the mass-cap fold, a pure gas valve: skipping past either is
+    ///         always sound (the bucket keeps the full-box bracket). An APPLIED fold costs one
+    ///         clamped dual enumeration; every ATTEMPT past the hot pair screen pays the fold's cold
+    ///         reads (the square moments), tightening or not. Charging the two separately keeps the
+    ///         expensive term at 8 while attempts that tighten nothing (~10k gas each) cannot spend
+    ///         it, so a run of them ahead in scan order no longer costs later buckets their fold.
+    ///         The adversarial worst case is 8 applied folds plus 16 empty attempts, gated against
+    ///         the EIP-7825 per-transaction cap; honest books (a handful of cap-bound buckets at a
+    ///         time) hit neither budget.
+    ///         Past either budget a bucket's price depends on the buckets scanned before it: the
+    ///         full-box bracket lowers the burn price (the discount stays with the remaining LPs),
+    ///         and a permissionless exit refuses with E422 when it exceeds the caller's tolerance.
     uint256 internal constant MASS_CAP_MAX_PER_SCAN = 8;
+    uint256 internal constant MASS_CAP_MAX_ATTEMPTS_PER_SCAN = 24;
 
     /// @notice Valuation context: market parameters + which mark is being bounded.
     struct Ctx {
@@ -303,6 +330,14 @@ library BucketBoundsLib {
     ///         valuation on all three totals: the share-mutating callers sit behind the E415
     ///         expired-unsettled gate, so an expired bucket is unreachable there; the fallback keeps
     ///         passive views revert-free and matches what settlement is about to realize.
+    ///         `accruedSpread` / `fairSpread` bound how far each burn leg can sit below the exact netted
+    ///         mark the same book is reported at (VirtualShareLib.withdraw's forced-exit leak check):
+    ///         the netting margin on a netted bucket, the full bracket width on a bracketed or
+    ///         fallback bucket, nothing on an expired (exact) bucket. Dust buckets are left out on
+    ///         purpose: their bracket is the collateral-bounded discount every burn accepts
+    ///         (DUST_BUCKET_DIVISOR), and charging it would let a few dust swaps close that exit.
+    ///         `dustWidth` carries that bracket on its own (Σ buyer collateral + pool backing over
+    ///         the dust buckets) for a caller that must not under-state the reported mark.
     ///         Regression: the BucketBounds containment fuzz + MintBurnPriceTable /
     ///         LpWithdrawTaxRegimes snapshots + BucketBoxLifecycle routing pins.
     function poolBounds(
@@ -312,7 +347,19 @@ library BucketBoundsLib {
         uint256 oracleIndex,
         Types.RateConvention convention,
         uint256 poolTotalCollateral
-    ) public view returns (int256 mintUpper, int256 accruedLower, int256 fairLower, bool capBinds) {
+    )
+        public
+        view
+        returns (
+            int256 mintUpper,
+            int256 accruedLower,
+            int256 fairLower,
+            bool capBinds,
+            uint256 accruedSpread,
+            uint256 fairSpread,
+            uint256 dustWidth
+        )
+    {
         (uint256[] memory occupiedIds, uint256 occupiedCount) = Utils.occupiedBucketIds(buckets, market.numBuckets);
         uint256[] memory tenors = new uint256[](occupiedCount);
         uint256[] memory activeBucketIds = new uint256[](occupiedCount);
@@ -351,6 +398,9 @@ library BucketBoundsLib {
                     int256 back = SwapFormulas.safeCast(dustPoolBack);
                     accruedLower -= back;
                     fairLower -= back;
+                    // Not spread: the bracket's width is the discount every burn accepts, not slack
+                    // a forced exit forfeits (see DUST_BUCKET_DIVISOR). Reported on its own.
+                    dustWidth += dustBuyerCol + dustPoolBack;
                     continue;
                 }
             }
@@ -390,7 +440,7 @@ library BucketBoundsLib {
             }
         }
 
-        if (activeCount == 0) return (mintUpper, accruedLower, fairLower, false);
+        if (activeCount == 0) return (mintUpper, accruedLower, fairLower, false, accruedSpread, fairSpread, dustWidth);
 
         uint256[] memory trimmedTenors = new uint256[](activeCount);
         for (uint256 i = 0; i < activeCount; i++) {
@@ -399,10 +449,11 @@ library BucketBoundsLib {
         // Base rates only for the fair leg (accrued leg passes projectedRate 0, no oracle read).
         int256[] memory fairRates = Utils.getBaseRateOracleBatch(market.baseSwapRateOracle, trimmedTenors);
 
-        // Chebyshev mass-cap gas valve — see MASS_CAP_MAX_PER_SCAN. Consumed per APPLIED cap (the
-        // skip gates are moment-math-cheap), first-come in scan order: pricing stays deterministic
-        // per scan, and past-budget buckets keep the always-sound full-box bracket.
-        uint256 massCapBudget = MASS_CAP_MAX_PER_SCAN;
+        // Mass-cap gas valve — see MASS_CAP_MAX_PER_SCAN. Both budgets are consumed first-come in
+        // scan order: pricing stays deterministic per scan, and once either runs out the remaining
+        // buckets keep the always-sound full-box bracket. Packed in one word (applied folds high,
+        // attempts low) that _activeBucketBounds charges and hands back.
+        uint256 massCapBudget = (MASS_CAP_MAX_PER_SCAN << 128) | MASS_CAP_MAX_ATTEMPTS_PER_SCAN;
 
         for (uint256 i = 0; i < activeCount; i++) {
             // Single storage->memory copy shared by both marks; skips the removal-only certified moments
@@ -436,6 +487,8 @@ library BucketBoundsLib {
                 accruedLower += loE;
                 Utils.requireNonNegativeCumulativeRate(fairRates[i], convention);
                 fairLower += loE;
+                accruedSpread += uint256(hiE - loE);
+                fairSpread += uint256(hiE - loE);
                 continue;
             }
 
@@ -450,14 +503,15 @@ library BucketBoundsLib {
             // range — no second enumeration. Extracted to a helper so the dual-range tuple, the
             // DualCornerParams literal and the composeBounds calls don't co-occupy the loop's stack.
             bool narrow = Utils.isNarrowBand(activeBucketIds[i] % Utils.NUM_RATE_BANDS, convention);
-            (int256 mintUp, int256 accLo, int256 fairLo, bool cb, bool mcUsed) = _activeBucketBounds(
-                buckets[activeBucketIds[i]], b, bx, actx, fairRates[i], narrow, massCapBudget > 0
-            );
-            if (mcUsed) massCapBudget--;
+            (int256 mintUp, int256 accLo, int256 fairLo, bool cb, uint256 mcLeft, uint256 aSp, uint256 fSp) =
+                _activeBucketBounds(buckets[activeBucketIds[i]], b, bx, actx, fairRates[i], narrow, massCapBudget);
+            massCapBudget = mcLeft;
             mintUpper += mintUp;
             accruedLower += accLo;
             fairLower += fairLo;
             if (cb) capBinds = true;
+            accruedSpread += aSp;
+            fairSpread += fSp;
         }
     }
 
@@ -474,7 +528,8 @@ library BucketBoundsLib {
     ///      for the ln payment, exp/ln dust covered by the margin's notional term). The
     ///      residual is the entry-time convexity family (index × entry-time coupling included), measured in
     ///      NettingIndexResidual and covered one-sidedly on all three marks by SwapFormulas.nettingMargin
-    ///      (theft → bounded tax; see the margin's doc for the coefficient details). Coverage: the margin
+    ///      (theft → bounded tax; see the margin's doc for the coefficient details), except the accrued
+    ///      marks' Cumulative rate-dispersion tail, an accepted gap documented there. Coverage: the margin
     ///      coefficients are empirically fitted; the soundness contract (margined floor ≤ true sum, margin
     ///      ≥ |leak| both directions) is fuzz-validated across the FULL reachable width — bucket windows
     ///      from the E729 floor (term/6) up to E704's maximum (the whole swapTerm), on a compounding
@@ -498,8 +553,10 @@ library BucketBoundsLib {
     ///      better-informed than the old full-collateral bracket, but an approximation.
     /// @dev Chebyshev mass-cap fold for one bracketed bucket — the tightened bracket inputs
     ///      composeMassCapBounds consumes. `applied == false` leaves every field zero-default and
-    ///      the caller keeps the plain composeBounds bracket.
+    ///      the caller keeps the plain composeBounds bracket; `attempted` marks a fold that passed
+    ///      the pair screen and paid the cold reads, applied or not (charged to the attempt budget).
     struct MassFold {
+        bool attempted;
         bool applied;
         int256 accLoT; // tightened accrued lower
         int256 accHiT; // tightened accrued upper
@@ -509,6 +566,12 @@ library BucketBoundsLib {
         uint256 nearLiqExt; // near-slice liquidation correction (SwapFormulas.massCapNearLiqExt)
     }
 
+    /// @dev What one bucket's fold charges poolBounds' packed valve word: an attempt takes one from
+    ///      the attempt budget (low half); an applied fold also takes one from the applied budget
+    ///      (high half). Charged only while both halves are nonzero, so neither underflows.
+    uint256 private constant FOLD_ATTEMPTED = 1;
+    uint256 private constant FOLD_APPLIED = (1 << 128) | 1;
+
     /// @dev The bracketed route's Chebyshev tightening: lazy square SLOADs (this route only — the
     ///      calm/netted scan never touches the cold slots), thresholds via massCapAxes, ONE
     ///      clamped dual enumeration through the same public entry the full box used, and the
@@ -517,6 +580,14 @@ library BucketBoundsLib {
     ///      discarded and its buyer cap serves only as its overshoot-screen input. `dp` is not
     ///      reused by the caller after the full-box pricing call, so the clamped boxes are written
     ///      in place.
+    /// @dev KNOWN LIMITATION: only rate and fee are clamped. Entry time and entry index are
+    ///      enumerated independently, so a corner can pair one member's time with another's
+    ///      index. When the index grows by more than ~swapRate * swapTerm / leverage between two
+    ///      same-band entries, the buyer cap appears to bind with every member solvent, and exits
+    ///      pay a discount (bounded by clampEnvelope) until those members leave, unless their
+    ///      minCollateralOut / maxSharesToRedeem is set against the fair mark (then they revert).
+    ///      Closing it needs a joint time/index bound; the mass cap cannot (equal members leave
+    ///      nothing to clamp).
     function _massCapFold(
         Types.Bucket storage sb,
         Types.Bucket memory b,
@@ -524,7 +595,13 @@ library BucketBoundsLib {
         SwapFormulas.DualResult memory r,
         uint256 liquidationIncentive
     ) private view returns (MassFold memory mf) {
-        // Pair screen first — hot-data-only, so the 2-member books every calm/netting scan is
+        // Nothing can clamp a lone member, a box that is a point on rate and fee (the only axes
+        // massCapAxes clamps), or an oversized notional (massCapAxes refuses it): return before
+        // any cold read, so they never spend the valve.
+        if (b.memberCount < 2 || (b.lpNotional >> 128) != 0 || (dp.rLo == dp.rHi && dp.fLo == dp.fHi)) {
+            return mf;
+        }
+        // Pair screen next — hot-data-only, so the 2-member books every calm/netting scan is
         // built from decide "cannot clamp" without touching the cold square slots.
         if (
             b.memberCount == 2
@@ -538,6 +615,7 @@ library BucketBoundsLib {
                     dp.fHi
                 )
         ) return mf;
+        mf.attempted = true;
         SwapFormulas.MassAxes memory a = SwapFormulas.massCapAxes(
             b.lpNotional,
             b.memberCount,
@@ -572,8 +650,20 @@ library BucketBoundsLib {
         Ctx memory actx,
         int256 fairRate,
         bool narrow,
-        bool massCapAllowed
-    ) private view returns (int256 mintUp, int256 accruedLo, int256 fairLo, bool buyerCapBinds, bool massCapUsed) {
+        uint256 massCapBudget
+    )
+        private
+        view
+        returns (
+            int256 mintUp,
+            int256 accruedLo,
+            int256 fairLo,
+            bool buyerCapBinds,
+            uint256 massCapLeft,
+            uint256 accruedSpread,
+            uint256 fairSpread
+        )
+    {
         // Build the params struct field-by-field (not as one literal) to avoid a stack-too-deep temporary.
         SwapFormulas.DualCornerParams memory dp;
         dp.notional = b.lpNotional;
@@ -607,11 +697,15 @@ library BucketBoundsLib {
         // pool-side liquidation danger alone brackets a bucket with inert buyer caps, and the
         // corner tax is the same). Netted/calm books never reach it; 2-member books decide
         // "cannot clamp" from hot data before the fold's lazy square SLOADs (pair screen).
+        massCapLeft = massCapBudget;
         MassFold memory mf;
-        if (massCapAllowed && pr.nettedFlags != (SwapFormulas.NETTED_ACCRUED | SwapFormulas.NETTED_FAIR)) {
+        if (
+            massCapBudget >> 128 != 0 && uint128(massCapBudget) != 0
+                && pr.nettedFlags != (SwapFormulas.NETTED_ACCRUED | SwapFormulas.NETTED_FAIR)
+        ) {
             mf = _massCapFold(sb, b, dp, r, actx.liquidationIncentive);
+            if (mf.attempted) massCapLeft -= mf.applied ? FOLD_APPLIED : FOLD_ATTEMPTED;
         }
-        massCapUsed = mf.applied;
 
         // Per-mark selection: a netted mark consumes its margined outputs; a bracketed mark composes
         // from the dual range — through the mass-cap combine whenever the Chebyshev tightening
@@ -620,6 +714,7 @@ library BucketBoundsLib {
         if (pr.nettedFlags & SwapFormulas.NETTED_ACCRUED != 0) {
             mintUp = pr.mintUpper;
             accruedLo = pr.accruedLower;
+            accruedSpread = pr.accruedMargin;
         } else if (mf.applied) {
             (accruedLo, mintUp) = composeMassCapBounds(
                 r.accruedLo, r.accruedHi, r.accGainOvershoot, mf.accLoT, mf.accHiT, mf.accOverT,
@@ -634,22 +729,34 @@ library BucketBoundsLib {
             );
             mintUp = aHi;
         }
+        // A bracketed mark is intersected with the clamp envelope, then its exact point can sit
+        // anywhere in [lo, hi]: charge the full width.
+        if (pr.nettedFlags & SwapFormulas.NETTED_ACCRUED == 0) {
+            (accruedLo, mintUp) = _withEnvelope(accruedLo, mintUp, r.accruedLo, r.accruedHi, r, b, actx.liquidationIncentive, true);
+            accruedSpread = uint256(mintUp - accruedLo);
+        }
 
         // Fair mark -> fair lower (its upper is unconsumed, so the fair tightening carries only the
         // lower leg; nearLiqExt is an accrued-mark quantity — the fair compose charges no liqExt).
         if (pr.nettedFlags & SwapFormulas.NETTED_FAIR != 0) {
             fairLo = pr.fairLower;
-        } else if (mf.applied) {
-            (fairLo,) = composeMassCapBounds(
-                r.fairLo, r.fairHi, r.fairGainOvershoot, mf.fairLoT, r.fairHi, mf.fairOverT,
-                0, r.capPoolMin, r.capPoolMax, b.memberCount, actx.liquidationIncentive, false,
-                b.totalBuyerCollateral, b.totalPoolBacking
-            );
+            fairSpread = pr.fairMargin;
         } else {
-            (fairLo, ) = composeBounds(
-                r.fairLo, r.fairHi, r.fairGainOvershoot, r.capPoolMin, r.capPoolMax, b.memberCount,
-                actx.liquidationIncentive, false, b.totalBuyerCollateral, b.totalPoolBacking
-            );
+            int256 fHi;
+            if (mf.applied) {
+                (fairLo, fHi) = composeMassCapBounds(
+                    r.fairLo, r.fairHi, r.fairGainOvershoot, mf.fairLoT, r.fairHi, mf.fairOverT,
+                    0, r.capPoolMin, r.capPoolMax, b.memberCount, actx.liquidationIncentive, false,
+                    b.totalBuyerCollateral, b.totalPoolBacking
+                );
+            } else {
+                (fairLo, fHi) = composeBounds(
+                    r.fairLo, r.fairHi, r.fairGainOvershoot, r.capPoolMin, r.capPoolMax, b.memberCount,
+                    actx.liquidationIncentive, false, b.totalBuyerCollateral, b.totalPoolBacking
+                );
+            }
+            (fairLo, fHi) = _withEnvelope(fairLo, fHi, r.fairLo, r.fairHi, r, b, actx.liquidationIncentive, false);
+            fairSpread = uint256(fHi - fairLo);
         }
 
         // Buyer-side cap binds when some accrued (rate, fee) evaluation point's gain exceeds that
@@ -659,8 +766,8 @@ library BucketBoundsLib {
         // maskable: a solvent co-bucket member widens the box but cannot restore the liquidatable
         // member's collateral, and the coupled fold over-approximates every member's own
         // (gain − cap)⁺ (premise P2′, BucketCapCouplingPremise) — so that member keeps the
-        // overshoot positive (the exact composeBounds trigger). Uniform across routes: zero whenever
-        // the accrued mark netted (its gate requires it) and zero-default on the certificate route.
+        // overshoot positive (the exact composeBounds trigger). Zero whenever the accrued mark
+        // netted (its gate requires it).
         buyerCapBinds = r.accGainOvershoot > 0;
     }
 
@@ -799,8 +906,13 @@ library BucketBoundsLib {
     ///      its own pool backing (deflates netted — mint-side risk). liqExt: once accrued loss
     ///      reaches backing − reward, pool-side liquidation transfers FULL backing; the burn side
     ///      additionally covers the reward slice so a pre-liquidation burn cannot dodge it (accrued
-    ///      mark only — the basis the liquidation trigger reads). Caps are per-notional-independent,
-    ///      so box-min totals and the coupled overshoot compose.
+    ///      mark only — the basis the liquidation trigger reads; the box-min trigger can lag a
+    ///      member's own by a few atoms, see VirtualShareLib.poolBurnPrice). The reward is sized at
+    ///      capPoolMax (the whole notional at the box-max |rate|), not the members' own backing, so a
+    ///      wide box can over-withhold by up to (capPoolMax − totalPoolBacking) × incentive, within
+    ///      the −totalPoolBacking floor; material only on dispersed open-band buckets
+    ///      (SCOPE_ASSUMPTIONS.md). Caps are per-notional-independent, so box-min totals and the
+    ///      coupled overshoot compose.
     function composeBounds(
         int256 pnlLo,
         int256 pnlHi,
@@ -842,6 +954,66 @@ library BucketBoundsLib {
         if (upper > capV) upper = capV;
         // Boxes can be stale-wide; never let the intersection invert the interval.
         if (lower > upper) lower = upper;
+    }
+
+    /// @notice Per-member clamp envelope of Σ clamp(vᵢ, −backingᵢ, colᵢ). Each member's clamped value
+    ///         lies in [min(vᵢ, colᵢ), max(vᵢ, −backingᵢ)], and the box-minimum caps are at most every
+    ///         member's own per-notional caps, so the sum lies in
+    ///         [min(pnlLo, capBuyerMin), max(pnlHi, −capPoolMin)], widened by the same liquidation
+    ///         slice and dust composeBounds charges and intersected with the posted collateral.
+    ///         composeBounds subtracts the overshoot at the box's high-rate corner from the value at
+    ///         its low-rate corner, a pairing no member can hold at once; on a wide rate box (the open
+    ///         bands) that drives its lower bound to the backing floor. Callers keep the tighter of
+    ///         the two brackets.
+    function clampEnvelope(
+        int256 pnlLo,
+        int256 pnlHi,
+        uint256 capBuyerMin,
+        uint256 capPoolMin,
+        uint256 capPoolMax,
+        uint256 memberCount,
+        uint256 liquidationIncentive,
+        bool accruedOnly,
+        uint256 totalBuyerCollateral,
+        uint256 totalPoolBacking
+    ) internal pure returns (int256 lower, int256 upper) {
+        int256 dust = memberCount > 1 ? int256(memberCount * DUST_PER_MEMBER) : int256(0);
+        int256 capB = SwapFormulas.safeCast(capBuyerMin);
+        lower = (pnlLo < capB ? pnlLo : capB) - dust;
+        if (accruedOnly && pnlLo < 0) {
+            uint256 rewardAtMin = Math.mulDiv(capPoolMin, liquidationIncentive, WAD);
+            if (uint256(-pnlLo) >= capPoolMin - rewardAtMin) {
+                lower -= int256(Math.mulDiv(capPoolMax, liquidationIncentive, WAD));
+            }
+        }
+        int256 negPool = -SwapFormulas.safeCast(capPoolMin);
+        upper = (pnlHi > negPool ? pnlHi : negPool) + dust;
+
+        int256 floorV = -SwapFormulas.safeCast(totalPoolBacking);
+        int256 capV = SwapFormulas.safeCast(totalBuyerCollateral);
+        if (lower < floorV) lower = floorV;
+        if (upper > capV) upper = capV;
+    }
+
+    /// @dev Intersects a composed bracket with the clamp envelope of the same mark's range.
+    function _withEnvelope(
+        int256 lo,
+        int256 hi,
+        int256 pnlLo,
+        int256 pnlHi,
+        SwapFormulas.DualResult memory r,
+        Types.Bucket memory b,
+        uint256 liquidationIncentive,
+        bool accruedOnly
+    ) private pure returns (int256, int256) {
+        (int256 eLo, int256 eHi) = clampEnvelope(
+            pnlLo, pnlHi, r.capBuyerMin, r.capPoolMin, r.capPoolMax, b.memberCount, liquidationIncentive,
+            accruedOnly, b.totalBuyerCollateral, b.totalPoolBacking
+        );
+        if (eLo > lo) lo = eLo;
+        if (eHi < hi) hi = eHi;
+        if (lo > hi) lo = hi;
+        return (lo, hi);
     }
 
     /// @dev Mass-cap compose: combines the full-box and Chebyshev-tightened bracket inputs through

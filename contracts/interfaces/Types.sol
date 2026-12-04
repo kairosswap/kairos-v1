@@ -161,6 +161,21 @@ library Types {
         uint64 dripEnd; // horizon; outstanding decays to zero by this time
     }
 
+    // Per-market cap on how fast buys can lock LP collateral: a token bucket holding at most
+    // maxWad × seasoned totalCollateral, refilling linearly over SwapFormulas.BUY_RATE_WINDOW. Bounds
+    // how much of the pool a mispriced quote can hand out before anyone can react. `used` only grows
+    // on buys (settlement and exits don't refund it), so filling the budget costs real positions.
+    // Markets start at createMarket's buyRateLimitWad. Tightening applies at once; loosening (incl.
+    // disabling) waits SwapFormulas.BUY_RATE_LOOSEN_DELAY in pendingMaxWad and is promoted lazily by the
+    // next buy or setter call (emitting BuyRateLimitSet). Storage lives in SwapCore; written under DELEGATECALL.
+    struct BuyRateLimit {
+        uint64 maxWad; // budget per window as a fraction of seasoned totalCollateral (WAD); 0 = disabled
+        uint64 pendingMaxWad; // queued loosening, live from pendingEta
+        uint64 pendingEta; // 0 = nothing queued
+        uint64 lastUpdate; // timestamp `used` was last drained to
+        uint256 used; // LP collateral locked by buys, draining at budget per window (token units)
+    }
+
     // Aggregates swap positions per sub-bucket, keyed by (time interval, entry-rate band):
     // id = timeIdx * Utils.NUM_RATE_BANDS + rateBand (see Utils.getBucketId). Cohorting by rate as
     // well as time bounds within-bucket heterogeneity so the value boxes below stay tight. Keys at
@@ -282,12 +297,9 @@ library Types {
         uint256 liquidationBounty; // 11 - prefunded liquidator reward, excluded from bucket totalBuyerCollateral
     }
 
-    // Market creation parameters struct
+    // Market creation parameters. Every oracle slot (referenceRateOracle, baseSwapRateOracle,
+    // riskPremiumOracle) must satisfy IPokeable's read-invariance contract (External.sol).
     struct CreateMarketParams {
-        // Must be poke-invariant — its read must not change across an oracle poke()
-        // (e.g. Aave live-read index, or Pyth via PythAdapter). A protocol-pokeable,
-        // "stale-until-poked" oracle here breaks NAV/settlement consistency; see
-        // SwapCore._initializeMarket for the rationale.
         address referenceRateOracle;
         address swapToken;
         uint64 leverageMultiplier;
@@ -307,6 +319,7 @@ library Types {
         bool lpWhitelistEnabled; // If true, only whitelisted LPs can supply to this market
         uint88 minCollateral; // Minimum collateral required from both buyer and LP per swap (in swap token decimals, must be > 0)
         RateConvention rateConvention; // How the reference rate oracle provides index data
+        bool earlyExitGainCapped; // If true, an early exit pays at most collateral + bounty (SwapCore.earlyExitGainCapped)
     }
 
     // Early exit request pairing a swap with its slippage guard

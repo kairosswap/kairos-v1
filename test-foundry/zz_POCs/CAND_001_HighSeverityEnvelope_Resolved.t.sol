@@ -6,7 +6,7 @@ import { Types } from "../../contracts/interfaces/Types.sol";
 import { Errors } from "../../contracts/lib/Errors.sol";
 import { SwapFormulas } from "../../contracts/lib/SwapFormulas.sol";
 import { Math } from "@openzeppelin/contracts/utils/math/Math.sol";
-import { CumulativeIndexBorrowAave } from "../../contracts/oracles/cumulativeIndex/CumulativeIndexBorrowAave.sol";
+import { CumulativeIndexBorrowAave, IAavePool } from "../../contracts/oracles/cumulativeIndex/CumulativeIndexBorrowAave.sol";
 import { IndexBaseRateV1, RawIndexBaseRateV1 } from "../../contracts/oracles/BaseRateAverageIndex/IndexBaseRateV1.sol";
 import { AaveBaseBorrowRateMinimum } from "../../contracts/oracles/BaseRateAverageIndex/AaveBaseBorrowRateMinimum.sol";
 import { RiskRateOracle } from "../../contracts/oracles/RiskRateOracle.sol";
@@ -21,6 +21,12 @@ contract CAND001SeverityAavePool {
     constructor(uint256 initialIndex) { variableDebtIndex = initialIndex; }
     function setVariableDebtIndex(uint256 newIndex) external { variableDebtIndex = newIndex; }
     function getReserveNormalizedVariableDebt(address) external view returns (uint256) { return variableDebtIndex; }
+    // Nonzero scaled debt keeps the adapter on the projected-index path; the pool is its own debt token.
+    function scaledTotalSupply() external pure returns (uint256) { return 1; }
+    function getReserveData(address) external view returns (IAavePool.ReserveDataLegacy memory r) {
+        r.variableBorrowIndex = uint128(variableDebtIndex);
+        r.variableDebtTokenAddress = address(this);
+    }
 }
 
 contract CAND001SeverityAaveStrategy {
@@ -31,8 +37,12 @@ contract CAND001SeverityAaveStrategy {
 
 contract CAND001SeverityAaveDataProvider {
     address public immutable strategy;
-    constructor(address strategy_) { strategy = strategy_; }
+    address public immutable variableDebtToken;
+    constructor(address strategy_, address variableDebtToken_) { strategy = strategy_; variableDebtToken = variableDebtToken_; }
     function getInterestRateStrategyAddress(address) external view returns (address) { return strategy; }
+    function getReserveTokensAddresses(address) external view returns (address, address, address) {
+        return (address(0), address(0), variableDebtToken);
+    }
 }
 
 /// @notice Inverted CAND-001 (H-02). The auditor PoC wired the BUY_FIXED and BUY_FLOATING sides to
@@ -104,7 +114,7 @@ contract CAND001HighSeverityEnvelopeResolvedTest is BaseTest {
         aavePool = new CAND001SeverityAavePool(RAY);
         aaveReference = new CumulativeIndexBorrowAave(address(aavePool), aaveAsset, "Aave V3 USDC borrow cumulative index");
         CAND001SeverityAaveStrategy strategy = new CAND001SeverityAaveStrategy(0.02e27);
-        aaveFloor = new AaveBaseBorrowRateMinimum(address(new CAND001SeverityAaveDataProvider(address(strategy))), aaveAsset);
+        aaveFloor = new AaveBaseBorrowRateMinimum(address(new CAND001SeverityAaveDataProvider(address(strategy), address(aavePool))), aaveAsset);
 
         fixedModel = _newRing("Aave USDC borrow bumped ring");
         fixedWrapper = new UpgradableTenorRateOracle(TERM, Types.RateConvention.Cumulative, address(fixedModel), address(this));
@@ -225,6 +235,8 @@ contract CAND001HighSeverityEnvelopeResolvedTest is BaseTest {
             false,
             1e6,
             Types.RateConvention.Cumulative,
+            0, // buyRateLimitWad
+            false, // capEarlyExitGain
             address(0), // expectedFeeToken
             0, // maxFeeAmount
             type(uint256).max // deadline

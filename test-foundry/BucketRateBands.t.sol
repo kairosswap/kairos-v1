@@ -157,6 +157,8 @@ contract BucketRateBandsTest is BaseTest {
             address(token), 5e18, term, DEFAULT_UTIL_SLOPE, DEFAULT_KINK_UTIL, DEFAULT_MAX_KINK_FEE,
             true, DEFAULT_EARLY_EXIT_FEE, DEFAULT_LIQ_INCENTIVE, 11, 5 days,
             address(riskPremiumOracle), address(riskPremiumOracle), false, 1, Types.RateConvention.Cumulative,
+            0, // buyRateLimitWad
+            false, // capEarlyExitGain
             address(0), // expectedFeeToken
             0, // maxFeeAmount
             type(uint256).max // deadline
@@ -170,6 +172,8 @@ contract BucketRateBandsTest is BaseTest {
             address(token), 5e18, term, DEFAULT_UTIL_SLOPE, DEFAULT_KINK_UTIL, DEFAULT_MAX_KINK_FEE,
             true, DEFAULT_EARLY_EXIT_FEE, DEFAULT_LIQ_INCENTIVE, 20, 4 days,
             address(riskPremiumOracle), address(riskPremiumOracle), false, 1, Types.RateConvention.Cumulative,
+            0, // buyRateLimitWad
+            false, // capEarlyExitGain
             address(0), // expectedFeeToken
             0, // maxFeeAmount
             type(uint256).max // deadline
@@ -185,6 +189,8 @@ contract BucketRateBandsTest is BaseTest {
             address(token), 12e18, DEFAULT_SWAP_TERM, DEFAULT_UTIL_SLOPE, DEFAULT_KINK_UTIL, DEFAULT_MAX_KINK_FEE,
             true, DEFAULT_EARLY_EXIT_FEE, DEFAULT_LIQ_INCENTIVE, DEFAULT_NUM_BUCKETS, DEFAULT_BUCKET_INTERVAL,
             address(riskPremiumOracle), address(riskPremiumOracle), false, 1, Types.RateConvention.Cumulative,
+            0, // buyRateLimitWad
+            false, // capEarlyExitGain
             address(0), // expectedFeeToken
             0, // maxFeeAmount
             type(uint256).max // deadline
@@ -197,6 +203,8 @@ contract BucketRateBandsTest is BaseTest {
             address(token), 12e18 + 1, DEFAULT_SWAP_TERM, DEFAULT_UTIL_SLOPE, DEFAULT_KINK_UTIL, DEFAULT_MAX_KINK_FEE,
             true, DEFAULT_EARLY_EXIT_FEE, DEFAULT_LIQ_INCENTIVE, DEFAULT_NUM_BUCKETS, DEFAULT_BUCKET_INTERVAL,
             address(riskPremiumOracle), address(riskPremiumOracle), false, 1, Types.RateConvention.Cumulative,
+            0, // buyRateLimitWad
+            false, // capEarlyExitGain
             address(0), // expectedFeeToken
             0, // maxFeeAmount
             type(uint256).max // deadline

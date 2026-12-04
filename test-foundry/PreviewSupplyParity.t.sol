@@ -136,6 +136,8 @@ contract PreviewSupplyParityTest is ViewsParityBase {
             false,
             1,
             Types.RateConvention.SpotRate,
+            0, // buyRateLimitWad
+            false, // capEarlyExitGain
             address(0),
             0,
             type(uint256).max

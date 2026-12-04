@@ -329,6 +329,8 @@ contract PairedLiquidationCollateralAsymmetryH06Test is Test, CoreDeployer {
             false,
             5e6,
             Types.RateConvention.Cumulative,
+            0, // buyRateLimitWad
+            false, // capEarlyExitGain
             address(0), // expectedFeeToken
             0, // maxFeeAmount
             type(uint256).max // deadline
@@ -388,6 +390,8 @@ contract PairedLiquidationCollateralAsymmetryH06Test is Test, CoreDeployer {
             false,
             5e6,
             Types.RateConvention.SpotCompoundRate,
+            0, // buyRateLimitWad
+            false, // capEarlyExitGain
             address(0), // expectedFeeToken
             0, // maxFeeAmount
             type(uint256).max // deadline

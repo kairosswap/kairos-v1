@@ -77,6 +77,8 @@ contract SettlementGasBurnFallbackTest is BaseTest {
             false,
             1,
             Types.RateConvention.Cumulative,
+            0, // buyRateLimitWad
+            false, // capEarlyExitGain
             address(0), // expectedFeeToken
             0, // maxFeeAmount
             type(uint256).max // deadline
@@ -188,5 +190,39 @@ contract SettlementGasBurnFallbackTest is BaseTest {
 
         assertTrue(_isSettled(), "within-grace healthy settlement must succeed via the self-call");
         assertFalse(_isTerminated(burnFixedId), "no termination on the healthy path");
+    }
+
+    /// @dev Past the grace, records the only post-maturity snapshot and steps inside its
+    ///      dedup window, then turns the oracle into a gas burner.
+    function _pastGraceDedupWindowSnapshotThenBurn() internal {
+        vm.warp(expiry + admin.settlementGracePeriodSec() + 1);
+        swapCore.updateMarketRateIndex(burnFixedId);
+        vm.warp(block.timestamp + 5);
+        burner.setBurn(true);
+    }
+
+    /// @notice Past the grace, a post-maturity snapshot still inside its dedup window gets the
+    ///         same fixed-budget update. A gas-burning oracle exhausts only that budget, and the
+    ///         swap settles on the stored snapshot — no extrapolation, no termination.
+    function test_settle_gasBurningOracle_pastGrace_dedupWindowSnapshot_settlesOnStored() public {
+        _pastGraceDedupWindowSnapshotThenBurn();
+
+        vm.recordLogs();
+        _settleWithGas(BASE_TX_GAS_LIMIT);
+
+        assertTrue(_isSettled(), "must settle on the stored snapshot at Base's tx gas limit");
+        assertEq(_extrapolatedEventCount(), 0, "stored-snapshot resolution must not extrapolate");
+        assertFalse(_isTerminated(burnFixedId), "market must stay live");
+        assertFalse(_isTerminated(burnFloatingId), "twin must stay live");
+    }
+
+    /// @notice A caller cannot starve that update to pick the stored snapshot over the one a
+    ///         prior `updateMarketRateIndex` would have overwritten it with.
+    function test_settle_pastGrace_dedupWindowSnapshot_underfundedRevertsE451() public {
+        _pastGraceDedupWindowSnapshotThenBurn();
+
+        vm.expectRevert(Errors.E451.selector);
+        _settleWithGas(MIN_FALLBACK_ADJUDICATION_GAS - 100_000);
+        assertFalse(_isSettled(), "underfunded settlement must not settle");
     }
 }

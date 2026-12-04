@@ -126,6 +126,12 @@ contract SwapStoreTest is BaseTest {
         assertEq(address(swapCore.admin()), address(admin));
     }
 
+    /// @notice The release number is readable through the store (docs/UPGRADE_SAFETY.md item 6). Bump
+    ///         this with SwapCore.CORE_VERSION on every logic release.
+    function test_coreVersionReadsThroughStore() public view {
+        assertEq(swapCore.CORE_VERSION(), 2);
+    }
+
     // ────────────────────────────────────────────────────────────────────────
     // Upgrade lifecycle
     // ────────────────────────────────────────────────────────────────────────
@@ -468,6 +474,8 @@ contract SwapStoreTest is BaseTest {
             false,
             1,
             Types.RateConvention.Cumulative,
+            0, // buyRateLimitWad
+            false, // capEarlyExitGain
             address(0),
             0,
             type(uint256).max

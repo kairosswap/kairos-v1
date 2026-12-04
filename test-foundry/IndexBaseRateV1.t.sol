@@ -968,4 +968,43 @@ contract IndexBaseRateV1Test is Test {
             assertEq(batch[i], single, "batch matches single");
         }
     }
+
+    // --------------------------------------------------------------------
+    // uint192 storage bound (Observation.rayIndex)
+    //
+    // `_realizedTwar` already refused an out-of-spec live reading, but `poke()` wrote the
+    // truncated value into the ring regardless -- so once the source returned to range, reads
+    // went valid again over a corrupted anchor. The write path now fails closed too, matching
+    // MorphoBaseRateV1 and the claim `_realizedTwar`'s own comment already made.
+    // --------------------------------------------------------------------
+
+    function test_constructor_rejects_source_above_uint192() public {
+        src.setCumulativeIndex(uint256(type(uint192).max) + 1);
+        vm.expectRevert(IndexBaseRateV1.IndexOverflow.selector);
+        _deployNoFloor();
+    }
+
+    function test_poke_rejects_source_above_uint192() public {
+        IndexBaseRateV1 o = _deployNoFloor();
+
+        vm.warp(SETUP_TIME + W);
+        src.setCumulativeIndex(uint256(type(uint192).max) + 1);
+
+        vm.expectRevert(IndexBaseRateV1.IndexOverflow.selector);
+        o.poke();
+    }
+
+    /// POSITIVE CONTROL: the bound is at uint192, not below it. Exactly type(uint192).max is
+    /// accepted and stored verbatim -- a guard that were off by one, or that still truncated,
+    /// fails here rather than passing silently alongside the two reverts above.
+    function test_poke_accepts_exactly_uint192_max() public {
+        IndexBaseRateV1 o = _deployNoFloor();
+
+        vm.warp(SETUP_TIME + W);
+        src.setCumulativeIndex(uint256(type(uint192).max));
+        o.poke();
+
+        (, uint192 stored) = o.observations(o.head());
+        assertEq(uint256(stored), uint256(type(uint192).max), "boundary value stored untruncated");
+    }
 }

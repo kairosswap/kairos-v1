@@ -70,7 +70,7 @@ contract BucketOps {
         view
         returns (int256 mintUpper, int256 accruedLower, int256 fairLower)
     {
-        (mintUpper, accruedLower, fairLower, ) =
+        (mintUpper, accruedLower, fairLower, , , , ) =
             BucketBoundsLib.poolBounds(buckets, market, rateIndex, oracleIndex, cv, poolTotalCollateral);
     }
 }
@@ -310,11 +310,11 @@ contract BucketBoxLifecycle is Test {
         MockOracle baseO = new MockOracle();
         baseO.setValue(0.05e18);
         ops.setBaseOracle(address(baseO));
-        // Open band (> 18.5%) so the narrow-band netting gate cannot fire; 150,000:1 notional skew
-        // puts the dust strictly beyond the Chebyshev threshold on both the rate and fee axes.
-        Types.SwapPosition memory w1 = _swap(150_000_000e6, 0.19e18, 0.0002e18, 0, T0 + 10, RAY);
-        Types.SwapPosition memory w2 = _swap(150_000_000e6, 0.1902e18, 0.0002e18, 0, T0 + 20, RAY);
-        Types.SwapPosition memory d = _swap(1_000e6, 0.20e18, 0.03e18, 0, T0 + 30, RAY);
+        // Open high band (> 28%) so the netting gate cannot fire; 150,000:1 notional skew puts the
+        // dust strictly beyond the Chebyshev threshold on both the rate and fee axes.
+        Types.SwapPosition memory w1 = _swap(150_000_000e6, 0.29e18, 0.0002e18, 0, T0 + 10, RAY);
+        Types.SwapPosition memory w2 = _swap(150_000_000e6, 0.2902e18, 0.0002e18, 0, T0 + 20, RAY);
+        Types.SwapPosition memory d = _swap(1_000e6, 0.31e18, 0.03e18, 0, T0 + 30, RAY);
         uint256 id = ops.bucketOf(w1);
         require(ops.bucketOf(w2) == id && ops.bucketOf(d) == id, "mass-cap book not co-located");
         ops.add(w1);
@@ -338,7 +338,9 @@ contract BucketBoxLifecycle is Test {
         assertLt(a.m, bk.lpNotional, "near mass must be a strict minority");
 
         vm.warp(T0 + INTERVAL + 5 days); // active
-        uint256 oracle = RAY + RAY / 5;
+        // Floating accrual close to the whales' fixed leg, so no member cap binds: the clamp
+        // envelope then equals the plain range and only the fold can tighten it.
+        uint256 oracle = RAY + RAY * 29 / 100 * (block.timestamp - T0) / 365 days;
         BucketBoundsLib.Ctx memory actx = _ctx(true, Types.RateConvention.Cumulative, oracle, 0, block.timestamp, 0.05e18);
         (int256 lo, int256 hi) = BucketBoundsRef.bucketPnLBounds(bk, actx);
         BucketBoundsLib.Ctx memory fctx = _ctx(false, Types.RateConvention.Cumulative, oracle, 0.05e18, block.timestamp, 0.05e18);
@@ -360,7 +362,97 @@ contract BucketBoxLifecycle is Test {
         assertTrue(lo > plo || hi < phi, "mass cap must strictly tighten this book");
     }
 
+    /// A bucket that can never tighten must not reach the valve's charge: lone members return
+    /// first. One more bracketed one-member bucket than the attempt budget, scanned before the
+    /// whale+dust book, leaves its fold intact; a full attempt budget of three-member buckets
+    /// (attempts that charge) costs the book its fold — the positive control that the valve is
+    /// live on this layout.
+    function test_valve_loneMembersDoNotSpendIt() public {
+        (uint256 bookId, int256[3] memory book) = _valveBook();
+        (int256[3] memory fillers, int256[3] memory both) =
+            _fillersThenBook(1, BucketBoundsLib.MASS_CAP_MAX_ATTEMPTS_PER_SCAN + 1, bookId);
+        for (uint256 k = 0; k < 3; k++) assertEq(both[k], fillers[k] + book[k], "lone members must not spend the valve");
+
+        (fillers, both) = _fillersThenBook(3, BucketBoundsLib.MASS_CAP_MAX_ATTEMPTS_PER_SCAN, bookId);
+        assertTrue(
+            both[1] < fillers[1] + book[1] || both[0] > fillers[0] + book[0],
+            "control: a full attempt budget ahead of the book must cost it the fold"
+        );
+    }
+
+    /// Attempts that tighten nothing spend only the attempt budget, never the applied one: as many
+    /// three-member buckets as the attempt budget spares over the applied one, scanned before the
+    /// whale+dust book, leave its fold intact. (The control above is this layout one budget full.)
+    function test_valve_emptyAttemptsDoNotSpendTheAppliedBudget() public {
+        (uint256 bookId, int256[3] memory book) = _valveBook();
+        uint256 spare = BucketBoundsLib.MASS_CAP_MAX_ATTEMPTS_PER_SCAN - BucketBoundsLib.MASS_CAP_MAX_PER_SCAN;
+        assertGt(spare, BucketBoundsLib.MASS_CAP_MAX_PER_SCAN, "more empty attempts than the applied budget");
+        (int256[3] memory fillers, int256[3] memory both) = _fillersThenBook(3, spare, bookId);
+        for (uint256 k = 0; k < 3; k++) {
+            assertEq(both[k], fillers[k] + book[k], "empty attempts must not cost the book its fold");
+        }
+    }
+
     // ── helpers ────────────────────────────────────────────────────────────────
+
+    /// The routing pin's whale+dust book (open high band, current window): the fold applies.
+    function _massCapBook() internal returns (uint256 id) {
+        Types.SwapPosition memory w1 = _swap(150_000_000e6, 0.29e18, 0.0002e18, 0, T0 + 10, RAY);
+        Types.SwapPosition memory w2 = _swap(150_000_000e6, 0.2902e18, 0.0002e18, 0, T0 + 20, RAY);
+        Types.SwapPosition memory d = _swap(1_000e6, 0.31e18, 0.03e18, 0, T0 + 30, RAY);
+        id = ops.bucketOf(w1);
+        ops.add(w1);
+        ops.add(w2);
+        ops.add(d);
+    }
+
+    /// The whale+dust book alone (its id and totals), on the valve tests' market.
+    function _valveBook() internal returns (uint256 bookId, int256[3] memory book) {
+        ops.setLiquidationIncentive(0.05e18);
+        MockOracle baseO = new MockOracle();
+        baseO.setValue(0.05e18);
+        ops.setBaseOracle(address(baseO));
+        uint256 snap = vm.snapshotState();
+        bookId = _massCapBook();
+        book = _valveTotals();
+        require(vm.revertToState(snap), "revert");
+    }
+
+    /// Totals of `count` fillers alone, then with the book added behind them.
+    function _fillersThenBook(uint256 members, uint256 count, uint256 bookId)
+        internal
+        returns (int256[3] memory fillers, int256[3] memory both)
+    {
+        uint256 snap = vm.snapshotState();
+        _valveFillers(members, count, bookId);
+        fillers = _valveTotals();
+        _massCapBook();
+        both = _valveTotals();
+        require(vm.revertToState(snap), "revert");
+    }
+
+    /// `count` bracketed buckets, three per window (open bands 0 and 8, and band 1 far below the
+    /// floating leg) in the windows before the book's, so the scan reaches them first. `members`
+    /// per bucket: 1 cannot tighten and returns before the charge; 3 spread across the band is a
+    /// charged attempt.
+    function _valveFillers(uint256 members, uint256 count, uint256 bookId) internal {
+        for (uint256 j = 0; j < count; j++) {
+            uint256 t = T0 - (1 + j / 3) * INTERVAL + 100;
+            int256 r = j % 3 == 0 ? int256(0.01e18) : j % 3 == 1 ? int256(0.32e18) : int256(0.019e18);
+            for (uint256 m = 0; m < members; m++) {
+                int256 rm = members == 1 ? r : r + (int256(m) - 1) * r / 16;
+                Types.SwapPosition memory s = _swap(1_000_000e6, rm, 0.002e18 * (m + 1), 0, t + m, RAY);
+                assertLt(ops.bucketOf(s), bookId, "fillers are scanned before the book");
+                ops.add(s);
+            }
+        }
+    }
+
+    function _valveTotals() internal returns (int256[3] memory t) {
+        vm.warp(T0 + INTERVAL + 5 days);
+        uint256 oracle = RAY + RAY * 29 / 100 * (block.timestamp - T0) / 365 days;
+        (t[0], t[1], t[2]) = ops.poolTotal(oracle, Types.RateConvention.Cumulative, 0);
+    }
 
     function _addPair() internal returns (uint256 id) {
         // Both baseRates in the OPEN high-cap band (> 18.5%) so the pair co-locates AND the narrow-band

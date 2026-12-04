@@ -126,6 +126,45 @@ contract ExpiryQueuePointerTest is BaseTest {
         _supplyCollateral(lp2, fixedMarketId, 1000e6);
     }
 
+    /// @notice exitSwapEarly shares the bounded scan. With the pointer lagging behind more than
+    ///         MAX_POINTER_ADVANCE settled entries, an early exit of a LIVE swap reverts E415
+    ///         conservatively — no matured swap is involved, this is the fail-closed mode — and
+    ///         advanceExpiryPointer lets it through.
+    function test_scanBound_gatesEarlyExit_untilPointerAdvanced() public {
+        uint256 numSettled = (Utils.MAX_POINTER_ADVANCE * 2) + 10; // 110 entries left behind the pointer
+        bytes32[] memory swapIds = new bytes32[](numSettled);
+        for (uint256 i = 0; i < numSettled; i++) {
+            swapIds[i] = _buySwap(buyer1, fixedMarketId, 100e6);
+        }
+
+        // The live target enters a full term later, so the batch is expired while it is not.
+        _advanceTimeAndIndex(DEFAULT_SWAP_TERM);
+        bytes32 live = _buySwap(buyer2, fixedMarketId, 100e6);
+        _advanceTimeAndIndex(1);
+
+        // Settle the batch tail-first so the pointer stays at 0, then the head: it advances 50 and
+        // leaves 60 settled entries between itself and the live swap.
+        for (uint256 i = numSettled - 1; i > 0; i--) {
+            _settleSwap(swapIds[i]);
+        }
+        _settleSwap(swapIds[0]);
+
+        Types.ExitRequest[] memory reqs = new Types.ExitRequest[](1);
+        reqs[0] = Types.ExitRequest({ swapId: live, minExitAmount: 0 });
+
+        // Scan from 50 hits the bound before reaching the live entry at 110 → fail-closed E415.
+        vm.prank(buyer2);
+        vm.expectRevert(Errors.E415.selector);
+        swapCore.exitSwapEarly(reqs, buyer2);
+
+        // One cleanup call moves the pointer to 100; the scan now reaches the live, unmatured head.
+        swapCore.advanceExpiryPointer(fixedMarketId);
+        vm.prank(buyer2);
+        swapCore.exitSwapEarly(reqs, buyer2);
+        (, , , bool settled) = _getSwapState(live);
+        assertTrue(settled, "early exit should go through once the pointer has caught up");
+    }
+
     /// @notice advanceExpiryPointer can be called by anyone (permissionless).
     function test_advanceExpiryPointer_permissionless() public {
         bytes32 swapId = _buySwap(buyer1, fixedMarketId, 1000e6);

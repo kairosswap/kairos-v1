@@ -144,6 +144,8 @@ contract DbgRoundingLeakDenomCalibrationTest is BaseTest {
             false, // lpWhitelistEnabled
             uint88(1), // minCollateral
             Types.RateConvention.SpotRate,
+            0, // buyRateLimitWad
+            false, // capEarlyExitGain
             address(0), // expectedFeeToken
             0, // maxFeeAmount
             type(uint256).max // deadline

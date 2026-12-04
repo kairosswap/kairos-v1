@@ -53,6 +53,8 @@ contract WideBucketMintBurnSpread is BaseTest {
             address(refO), address(baseO), address(floatBaseO), address(token),
             LEV, TERM, 0, 0.7e18, 0, true, DEFAULT_EARLY_EXIT_FEE, DEFAULT_LIQ_INCENTIVE,
             27, BI, address(rpO), address(rpO), false, 1, Types.RateConvention.Cumulative,
+            0, // buyRateLimitWad
+            false, // capEarlyExitGain
             address(0), 0, type(uint256).max
         );
         vm.warp(BI * 1000); // align to a bucket boundary so all buys share one time-bucket

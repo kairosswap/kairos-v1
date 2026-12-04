@@ -46,6 +46,8 @@ contract MultiDecimalTokenTest is BaseTest {
             false,
             1, // minCollateral
             Types.RateConvention.Cumulative, // rateConvention
+            0, // buyRateLimitWad
+            false, // capEarlyExitGain
             address(0), // expectedFeeToken
             0, // maxFeeAmount
             type(uint256).max // deadline
@@ -73,6 +75,8 @@ contract MultiDecimalTokenTest is BaseTest {
             false,
             1, // minCollateral
             Types.RateConvention.Cumulative, // rateConvention
+            0, // buyRateLimitWad
+            false, // capEarlyExitGain
             address(0), // expectedFeeToken
             0, // maxFeeAmount
             type(uint256).max // deadline

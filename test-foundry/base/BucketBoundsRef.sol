@@ -37,8 +37,19 @@ library BucketBoundsRef {
         (bool early, int256 loE, int256 hiE) = BucketBoundsLib._boundsFallback(bucket, bx);
         if (early) return (loE, hiE);
 
-        (, uint256 capPoolMin, uint256 capPoolMax) = BucketBoundsLib._boxMinCaps(bucket, bx, ctx);
-        return _tightBounds(bucket, bx, capPoolMin, capPoolMax, ctx);
+        (uint256 capBuyerMin, uint256 capPoolMin, uint256 capPoolMax) = BucketBoundsLib._boxMinCaps(bucket, bx, ctx);
+        (lower, upper) = _tightBounds(bucket, bx, capPoolMin, capPoolMax, ctx);
+
+        // Intersected with the clamp envelope of the same range, as _activeBucketBounds does for a
+        // bracketed mark.
+        (int256 pnlLo, int256 pnlHi,) = memberPnlRange(bucket, bx, ctx);
+        (int256 eLo, int256 eHi) = BucketBoundsLib.clampEnvelope(
+            pnlLo, pnlHi, capBuyerMin, capPoolMin, capPoolMax, bucket.memberCount, ctx.liquidationIncentive,
+            ctx.accruedOnly, bucket.totalBuyerCollateral, bucket.totalPoolBacking
+        );
+        if (eLo > lower) lower = eLo;
+        if (eHi < upper) upper = eHi;
+        if (lower > upper) lower = upper;
     }
 
     /// @notice The exact tight (corner-enumeration) branch: bracket the uncapped sum off the

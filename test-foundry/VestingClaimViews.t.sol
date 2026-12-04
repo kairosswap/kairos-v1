@@ -6,7 +6,7 @@ import "./base/ViewsParityBase.sol";
 /// @title VestingClaimViewsTest
 /// @notice Pins Views.lpVestingClaim — the per-LP pro-rata slice of the pool-level vesting
 ///         reserve — to the protocol's own accounting:
-///           1. exact match with the KairosMarketAdapter._heldValue add-back formula
+///           1. exact match with the VirtualShareLib._vestingClaim add-back formula
 ///              (floor the per-share deduction, then multiply by shares and floor again);
 ///           2. claims never over-distribute the outstanding reserve across LPs;
 ///           3. linear decay to zero exactly at the event-published dripEnd (the frontend's
@@ -14,7 +14,7 @@ import "./base/ViewsParityBase.sol";
 ///           4. blended re-based reserves (sequential exits) stay consistent;
 ///           5. zero for unknown markets and share-less LPs.
 contract VestingClaimViewsTest is ViewsParityBase {
-    /// @dev The adapter's add-back rounding, byte-for-byte (KairosMarketAdapter._heldValue).
+    /// @dev The forced-exit add-back rounding, byte-for-byte (VirtualShareLib._vestingClaim).
     function _adapterAddBack(bytes32 marketId, address lp) internal view returns (uint256) {
         uint256 shares = swapCore.getLpShares(marketId, lp);
         if (shares == 0) return 0;

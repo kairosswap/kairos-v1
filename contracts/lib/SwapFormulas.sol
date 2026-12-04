@@ -20,6 +20,14 @@ library SwapFormulas {
     uint256 internal constant MIN_RATE = 1e14; // 0.01% minimum rate in WAD
     uint256 internal constant MIN_INDEX = 1e6; // Floor for floating index to ensure recoverability
 
+    // Ceiling for a floating index, set by the uint208 packing of RateIndexLib.Snapshot.indexValue.
+    // This is a storage-layout bound, not an economic one: INITIAL_INDEX is 1e27 and a decade at 20%
+    // lands near 7e27, so a conformant source sits ~35 orders below it. It is enforced at every
+    // producer (requireIndexInRange) rather than at the cast, because a truncated index is
+    // `value mod 2^208` — an arbitrary number that can land BELOW a swap's entry index and invert the
+    // sign of its P&L. There is no conservative stale reading to fall back on, so producers refuse.
+    uint256 internal constant MAX_INDEX = type(uint208).max;
+
     // SpotCompound netting requires every member entry index within 1000x decay of INITIAL
     // (index box min >= this): the geometric-mean roundtrip returns an integer-RAY index, so its
     // log quantization is ~1/geoMean — inside nettingMargin's flat per-member dust for any
@@ -41,30 +49,23 @@ library SwapFormulas {
     // Largest WAD-scaled input FixedPointMathLib.expWad accepts before it overflows/reverts (~e^135.3).
     int256 internal constant MAX_EXP_INPUT_WAD = 135305999368893231589;
 
-    // Calm-certificate compound-family slack (see _certFixedFamily). δ-LEMMA — deviation of
-    // calculateCompoundAccruedFixedPayment from its real-arithmetic value, per evaluation, on the
-    // certificate's domain. payment = n·(e^x − 1)/WAD with x = ln(1 + y)·elapsed/term (WAD-scaled),
-    // y = fold·term/YEAR. Exponent error sources (wei of x):
-    //   (1) yMag mulDiv floor: ≤ 1 wei of y, amplified by d ln/dy = WAD/onePlusY ≤ 2 — the seam
-    //       bail guarantees onePlusY > WAD/2 on every non-bailed fold (proven for all inputs:
-    //       SwapFormulasHalmos.check_certSeamBailMargin_onePlusYAboveHalfWad) ⇒ ≤ 2 wei.
-    //   (2) lnWad approximation: ≤ ~1 ulp (Remco Bloemen's exp/ln, credited in solady — the
-    //       published error analysis is the one EXTERNAL dependency of this bound).
-    //   (3) (ln·elapsed)/term integer divide: ≤ 1 wei.
-    // Total δx ≤ ~4 wei; growth error ≤ δx·e^x plus expWad's own ~1 ulp relative ⇒ ≤ ~6·e^x wei
-    // (WAD scale); payment error ≤ 6·n·e^x/WAD + 1 (final mulDiv floor). The interior-fold-vs-
-    // endpoint comparison is two-sided: ≤ 12·n·e^x/WAD + 2. Since n·e^x == n + |payment| ≤
-    // notional + max(|cLo|,|cHi|), COEFF = 24 ≥ 2·12 dominates with ~2x headroom; FLOOR covers the
-    // flat terms and the straight-line branches (single mulDiv, ≤ 1 wei). Status: proof modulo the
-    // library accuracy in (2)/expWad; empirically backstopped by the CalmCertificate containment
-    // fuzz (path-consistent / stale-box / long-tenor / 1e26-notional generators). Economically nil
-    // at any scale (≤ tens of parts per 1e18 of notional + bound magnitude).
-    uint256 internal constant CERT_COMPOUND_SLACK_COEFF = 24; // wei per WAD of (notional + bound magnitude)
-    uint256 internal constant CERT_COMPOUND_SLACK_FLOOR = 16; // flat wei floor (mulDiv floors, degenerate boxes)
+    // Exponent ceiling for indexFromCumulativeRateTimeCompound: the largest x with
+    // INITIAL_INDEX * e^x <= MAX_INDEX, so that convention can never produce an index the snapshot
+    // packing would truncate. DERIVED, not chosen — the true crossing is
+    // ln(MAX_INDEX / INITIAL_INDEX) ~ 82.00482, and 82 is the integer below it
+    // (INITIAL_INDEX * e^82 ~ 4.094e62 < MAX_INDEX ~ 4.114e62, ~0.48% margin). Admitted inclusively;
+    // pinned by RateIndexBoundsRegression.test_exponent_at_ceiling_is_representable. Rounding down
+    // to an integer rejects x in [82, 82.00482), i.e. indices in ~[4.094e62, 4.114e62] — deliberate,
+    // and unreachable: it buys the bound for free by reusing the comparison already at that call
+    // site, where checking the result instead would cost Utils ~19B, more than its remaining
+    // EIP-170 headroom. Recompute if INITIAL_INDEX or Snapshot.indexValue's width changes.
+    int256 internal constant MAX_COMPOUND_EXP_WAD = 82e18;
 
     // nettingMargin coefficients (see its dust/tail doc; validation envelope in
     // docs/launch-checklist-and-audit-scope.md). Fitted independently of
     // BucketBoundsLib.DUST_PER_MEMBER — same value today, no required equality.
+    // Also absorbs the Cumulative harmonic-index round trip, < I/RAY atoms per member, so the flat
+    // value bounds the supported reference-index scale (≤ 32·RAY; see nettingMargin).
     uint256 internal constant NETTING_DUST_PER_MEMBER = 64; // atoms per member: per-member mark division floors
     uint256 internal constant NETTING_DUST_NOTIONAL_WAD = 2048; // wei per WAD of notional: SpotCompound exp/ln chain
     uint256 internal constant NETTING_LIN_TAIL_DIVISOR = 1e7; // n·rate/(WAD·this): the W-independent linear tail
@@ -77,6 +78,18 @@ library SwapFormulas {
     function safeCast(uint256 a) internal pure returns (int256) {
         if (a > uint256(type(int256).max)) revert Errors.E724();
         return int256(a);
+    }
+
+    /**
+     * @notice Reverts unless `val` fits the MAX_INDEX bound the snapshot packing imposes.
+     * @dev Called at every point an index is PRODUCED — the raw Cumulative oracle read
+     *      (RateIndexLib.readCumulativeIndex) and the compound derivation below — so every
+     *      downstream consumer is safe by construction rather than by its own guard. Kept
+     *      `internal` so it inlines: a public library entry would add a delegatecall and a link
+     *      requirement to each caller.
+     */
+    function requireIndexInRange(uint256 val) internal pure {
+        if (val > MAX_INDEX) revert Errors.E731();
     }
 
     /**
@@ -352,6 +365,16 @@ library SwapFormulas {
     ///      exponents fall back to the linear base rather than revert (the closeout path also
     ///      serves NAV/view reads). Fees stay linear and are the caller's concern; the result is
     ///      added to a `calculateSwapPayment`-priced leg.
+    ///      Assumes the reference source accrues frequently relative to `timeRemaining`. A source
+    ///      that credits suppliers a share k < 1 of compounded borrow interest (a Morpho Blue
+    ///      supply index) realizes k·(exp(u/k) − 1) over a single accrual against the projected
+    ///      exp(u) − 1, so sparse accrual leaves this projection below the realized leg, to the
+    ///      buyer's benefit on an early exit or closeout. The gap is first-order in the accrual
+    ///      interval and vanishes as it shrinks; borrow indices (k = 1) are exact. Projecting the
+    ///      single-accrual bound instead would overcharge buyers whenever the source accrues
+    ///      normally. Supply-side Cumulative markets therefore require the underlying market to
+    ///      accrue frequently, through organic activity or a keeper calling its accrual function;
+    ///      checkpointing the adapter does not accrue it.
     /// @param notional Notional in swap token decimals
     /// @param projectedRate Projected base rate for the remaining interval (WAD); precondition:
     ///        non-negative on Cumulative markets (see requireNonNegativeCumulativeRate) — a
@@ -407,7 +430,12 @@ library SwapFormulas {
     function indexFromCumulativeRateTimeCompound(int256 crt) internal pure returns (uint256) {
         // exponent = crt / SECONDS_IN_YEAR (result in WAD)
         int256 exponent = crt / int256(SECONDS_IN_YEAR);
-        if (exponent >= MAX_EXP_INPUT_WAD) revert Errors.E726();
+        // Bounded by the INDEX ceiling, not expWad's input ceiling — see MAX_COMPOUND_EXP_WAD,
+        // which is inclusive, hence `>`. This is the compound convention's producer-side MAX_INDEX
+        // guard; both callers (RateIndexLib.update, Utils.getFreshIndex) are covered here. The
+        // linear twin above needs no guard: reaching MAX_INDEX there requires crt > 1.3e61, i.e.
+        // ~1.3e34 seconds at the MAX_RATE_WAD ceiling.
+        if (exponent > MAX_COMPOUND_EXP_WAD) revert Errors.E726();
         int256 expResult = FixedPointMathLib.expWad(exponent);
         if (expResult <= 0) return MIN_INDEX;
         uint256 result = Math.mulDiv(INITIAL_INDEX, uint256(expResult), WAD);
@@ -747,6 +775,42 @@ library SwapFormulas {
         return avg - Math.mulDiv(avg - spotTotal, elapsed, window);
     }
 
+    // ============ Buy Rate Limit (pure core) ============
+
+    /// @notice A fully used buy-rate budget is fully refilled after this long (linear refill).
+    uint256 internal constant BUY_RATE_WINDOW = 1 hours;
+    /// @notice Delay before a looser or disabled buy-rate limit takes effect, so LPs can exit first.
+    uint256 internal constant BUY_RATE_LOOSEN_DELAY = 3 days;
+
+    /**
+     * @notice The limit live at `nowTs`: the queued loosening once its eta has passed, else maxWad.
+     * @dev Shared by the buy path (VirtualShareLib) and the read-only preview (Views).
+     */
+    function liveBuyRateMax(Types.BuyRateLimit memory l, uint256 nowTs) internal pure returns (uint64) {
+        return l.pendingEta != 0 && nowTs >= l.pendingEta ? l.pendingMaxWad : l.maxWad;
+    }
+
+    /**
+     * @notice The per-window budget and how much of it is still used at `nowTs`.
+     * @dev Token bucket: `used` drains at `budget` per BUY_RATE_WINDOW. The drain uses the current
+     *      budget for the whole elapsed span, so a pool that shrank since the last buy refills slower.
+     * @param seasonedTotal JIT-resistant min(EMA, spot) totalCollateral — the basis the fee prices on,
+     *        so a deposit placed right before a buy can't raise the budget it draws on.
+     */
+    function buyRateBudget(
+        uint256 used,
+        uint256 lastUpdate,
+        uint256 seasonedTotal,
+        uint256 maxWad,
+        uint256 nowTs
+    ) internal pure returns (uint256 budget, uint256 usedNow) {
+        budget = Math.mulDiv(seasonedTotal, maxWad, WAD);
+        uint256 elapsed = nowTs - lastUpdate;
+        if (elapsed >= BUY_RATE_WINDOW) return (budget, 0);
+        uint256 refill = Math.mulDiv(budget, elapsed, BUY_RATE_WINDOW);
+        usedNow = used > refill ? used - refill : 0;
+    }
+
     /**
      * @notice Prices the integral utilization fee against an already-seasoned total collateral.
      * @dev Pure core shared by the live buy path (Utils.seasonedUtilizationFee) and the off-chain
@@ -875,7 +939,8 @@ library SwapFormulas {
      * @dev Callers must refresh the oracle index before this so oracleIndex is current.
      * @dev AGGREGATE APPROXIMATION — bucket MTM does not reconstruct Σ(per-swap settlement) exactly.
      *      Payments are computed once on aggregate `lpNotional` with bucket-averaged inputs, diverging
-     *      from the per-swap sum via four bounded sources (net sign indeterminate, ~cents at scale):
+     *      from the per-swap sum via four sources (net sign indeterminate). The first three are
+     *      ~cents at scale; the fourth depends on the shape of the base-rate curve:
      *        - Payment floor-rounding: the aggregate mulDiv floors UP vs Σfloor(per-swap) by
      *          ≤ (positions−1) wei per leg.
      *        - Averaged-input truncation: floored avgFixedRate / avg util+risk fees round DOWN, a few wei/leg.
@@ -885,10 +950,17 @@ library SwapFormulas {
      *          net without index bias (the geometric recon adds exp/ln ulp dust, covered by
      *          nettingMargin's notional-proportional term).
      *        - Averaged remaining tenor: the remaining leg reads `projectedRate` at one bucket-averaged
-     *          tenor — a convexity (Jensen) approximation under nonlinear base-rate curves (e.g. exp(r·T)).
-     *          The within-bucket entry-time/tenor convexity leak is covered by the conservative
-     *          SwapFormulas.nettingMargin + the varB _fixedLegConvexityCorrection (O(bucketInterval²)),
-     *          not by a bucket-count floor.
+     *          tenor τ̄, replacing Σ nᵢ·τᵢ·ρ(τᵢ) with n·τ̄·ρ(τ̄) — exact only where τ·ρ(τ) is linear
+     *          across the members' tenors. For a single compounding rate (τ·ρ(τ) ∝ e^(r·τ) − 1) the
+     *          residual is the entry-time convexity term that nettingMargin's fair margin and the varB
+     *          _fixedLegConvexityCorrection are sized for. KNOWN LIMITATION: a curve that blends a
+     *          short-end rate into a different long-end rate (e.g. a spot-to-target mean-reversion
+     *          curve) adds curvature near the short end that no margin bounds, so the fair mark can
+     *          overvalue the pool on either market side while a bucket's members straddle that bend,
+     *          until the oldest member settles. It is absorbed in practice by the burn's min(fair, accrued) and
+     *          the netting margins on a book with continuous flow; a book concentrated in one or two
+     *          buckets after an adverse rate move can pass a residual to an exiting LP. Accepted:
+     *          closing it needs quotes at the bucket's tenor extremes on every pricing path.
      *      All four are inherent to active-bucket aggregation: there is no wei-exact NAV for still-active
      *      positions (getVirtualSharePrice per-swap-settles only EXPIRED-unsettled swaps — the stale
      *      bucket case SwapCore._revertIfExpiredUnsettled also gates). The divergence is transient (each
@@ -959,7 +1031,7 @@ library SwapFormulas {
     ///      compoundAccruedBase-dependent leg assembly, unaccrued-fee exclusion, covariance corrections,
     ///      and collateral caps, over the shared prelude `sh`. The accruedOnly override of
     ///      timeRemaining is the only per-mark divergence; statement order and rounding are
-    ///      value-locked by the corner/cert differential tests.
+    ///      value-locked by the corner differential tests.
     function _bucketPnLTail(
         Types.Bucket memory bucket,
         uint32 swapTerm,
@@ -1268,9 +1340,15 @@ library SwapFormulas {
     ///      per (index, fee, entryTime) instead of once per corner. The legs reuse the
     ///      same audited helpers (accruedFixedLeg / calculateSwapPayment / deriveRateFromIndex /
     ///      cumulativeRemainingCrossTerm) in the same order and with the same arguments as the monolith,
-    ///      so each corner value matches bit-for-bit. Differential-verified in BucketCornerRange.t.sol;
-    ///      the conservative-bounds soundness (BucketBounds containment + BucketBoundsHalmos) is
-    ///      unaffected because the corner SET and each corner VALUE are unchanged.
+    ///      so each corner value matches bit-for-bit at elapsed > 0. Differential-verified in
+    ///      BucketCornerRange.t.sol; the conservative-bounds soundness (BucketBounds containment +
+    ///      BucketBoundsHalmos) is unaffected because the corner SET and those corner VALUES are
+    ///      unchanged. One deliberate departure: a zero-elapsed corner prices its index's realized
+    ///      growth over 1s, where the monolith skips accrual. The skip is exact only for a real
+    ///      bucket (elapsed 0 means every member entered at the current index); a box corner can
+    ///      pair an older member's index with tHi == currentTime, and 1s is that corner's value in
+    ///      the limit (BucketCornerZeroElapsed.t.sol). A corner already at the live index keeps
+    ///      the monolith's zero (BucketCornerRange.t.sol).
     ///      INTERNAL (not public): production routes exclusively through
     ///      priceBucketForPool — this single-mark enumeration is the
     ///      differential reference for the test-side chain (BucketBoundsRef / BucketCornerRange),
@@ -1326,12 +1404,16 @@ library SwapFormulas {
             uint256 timeRemaining = p.accruedOnly ? 0 : (p.swapTerm > timeElapsed ? p.swapTerm - timeElapsed : 0);
 
             // Accrued floating rate hoisted per (index, entryTime) corner — see _dualPnlRanges'
-            // hoist doc (same ≤ ni·nt ≤ 6 bound and monolith-matching guard).
+            // hoist doc (same ≤ ni·nt ≤ 6 bound and zero-elapsed 1s rule).
             int256[2] memory accRates;
             for (uint256 b = 0; b < ni; b++) {
-                accRates[b] = (totalElapsed > 0 && avgIdx[b] > 0)
-                    ? deriveRateFromIndex(avgIdx[b], p.oracleIndex, totalElapsed, p.convention)
+                accRates[b] = avgIdx[b] > 0
+                    ? deriveRateFromIndex(avgIdx[b], p.oracleIndex, totalElapsed > 0 ? totalElapsed : 1, p.convention)
                     : int256(0);
+            }
+            if (totalElapsed == 0) {
+                if (p.iLo == p.oracleIndex) accRates[0] = 0;
+                if (p.iHi == p.oracleIndex) accRates[1] = 0;
             }
 
             for (uint256 c = 0; c < nf; c++) {
@@ -1499,9 +1581,10 @@ library SwapFormulas {
         int256 mintUpper; // accNet + accruedMargin (NETTED_ACCRUED only; else zero-default)
         int256 accruedLower; // accNet − accruedMargin (NETTED_ACCRUED only; else zero-default)
         int256 fairLower; // fairNet − fairMargin (NETTED_FAIR only; else zero-default)
-        // caps always populated. A mark whose bit is CLEAR always has its dual ranges + gain
-        // overshoots populated (the certificate route sets both bits and populates neither). No
-        // consumer reads a mark's overshoot when its bit is set — that mark's gate implies zero.
+        uint256 accruedMargin; // the margin above (NETTED_ACCRUED only): the netted burn's discount below accNet
+        uint256 fairMargin; // the margin above (NETTED_FAIR only): the netted burn's discount below fairNet
+        // caps, dual ranges and gain overshoots always populated. No consumer reads a mark's
+        // overshoot when its bit is set — that mark's gate implies zero.
         // The heterogeneity test is an OR across marks, so a mark with a coincidentally degenerate
         // range nets through the trio when only the other mark is heterogeneous: sound both ways
         // (margin ≥ the bracket's dust), sub-dust either way.
@@ -1515,14 +1598,15 @@ library SwapFormulas {
     ///      mark — that mark's uncapped member range sits inside the box-minimum caps — the
     ///      composition cannot move that mark's realizable sum, so the aggregate netted point IS the
     ///      true per-swap sum for that mark. Each mark nets on its own clauses; a mark whose clauses
-    ///      fail keeps its composed bracket (the certificate fast path still requires both marks).
+    ///      fail keeps its composed bracket.
     ///      Only netted when the bucket is actually HETEROGENEOUS (a homogeneous bucket's bracket
     ///      self-collapses to the same point at zero tax — netting would cost ~2 extra valuations for
     ///      nothing). All three conventions net: the harmonic-mean index is exact for the
     ///      Cumulative ratio leg, the arithmetic moment for SpotRate's additive leg, and the
     ///      geometric mean of the log moment for SpotCompound's ln leg. The margins are
     ///      applied incumbent-favored on all three outputs (see nettingMargin): mint UP, both burns
-    ///      DOWN, so netting can never move value against the pool (theft → bounded tax). The ranges
+    ///      DOWN, so netting can never move value against the pool (theft → bounded tax), short of
+    ///      the accrued marks' rate-dispersion gap documented on nettingMargin. The ranges
     ///      here are sound intrinsically — the corner set includes the maturity-kink entry-time point
     ///      (_entryTimeCorners), so straddling boxes need no caller guard; only the caller's
     ///      corner-cap backstop precedes this.
@@ -1531,19 +1615,6 @@ library SwapFormulas {
         Types.Bucket memory bucket,
         bool narrow
     ) public pure returns (BucketPriceResult memory r) {
-        // CALM CERTIFICATE (fast path): on the netting-eligible shape, first try to prove the danger
-        // gate with the DECOUPLED per-leg-family ranges (certDualRanges) — a strict over-approximation
-        // of the corner enumeration costing ≤6 deriveRateFromIndex (6 only for a maturity-straddling
-        // box) + ≤4 compounded-leg evaluations
-        // and linear assembly, instead of ≤24 compounded-leg evaluations (16 non-straddling) plus
-        // the full corner loops.
-        // Certificate-pass ⟹ enumerated-gate-pass (containment), so routing straight to the netted
-        // trio is value-identical to the enumerated route; certificate-fail falls through to the exact
-        // enumerated path unchanged. The certificate is conservative one-way: it can only MISS
-        // nettings (paying today's cost), never admit one the enumeration would reject.
-        // Eligibility tests BOX heterogeneity (decidable pre-enumeration) where the enumerated gate
-        // tested range heterogeneity; a heterogeneous box with coincidentally degenerate ranges nets
-        // here where it previously bracketed — sound (the gate passed) and strictly tighter.
         // Conventions: Cumulative nets exactly via the harmonic index moment; SpotRate via the
         // arithmetic moment; SpotCompound via the log moment's geometric mean (each convention's
         // float payment is linear in 1/idx, idx, and ln(idx) respectively — see the monolith's
@@ -1572,42 +1643,23 @@ library SwapFormulas {
                     || p.iLo >= SPOT_COMPOUND_NETTING_INDEX_FLOOR
             )
             && (p.rLo != p.rHi || p.iLo != p.iHi || p.fLo != p.fHi || p.tLo != p.tHi);
-        if (eligible) {
-            (r.dual.capBuyerMin, r.dual.capPoolMin, r.dual.capPoolMax) =
-                _dualBoxMinCaps(p);
-            // Accrued-leg gate cap backed off by the pool-side liquidation reward: netting requires
-            // worst loss < capPoolMin - reward, the exact complement of composeBounds' liqExt trigger,
-            // so a netted burn cannot dodge the reward slice the bracket charges on a member that may
-            // already be past the liquidation trigger (poolBurnPrice invariant).
-            int256 accPoolCap = _accGateCap(r.dual.capPoolMin, p.liquidationIncentive);
-            (bool ok, int256 cAccLo, int256 cAccHi, int256 cFairLo, int256 cFairHi) = certDualRanges(p);
-            if (
-                ok && cAccHi <= safeCast(r.dual.capBuyerMin) && cAccLo > -accPoolCap
-                    && cFairHi <= safeCast(r.dual.capBuyerMin) && cFairLo >= -safeCast(r.dual.capPoolMin)
-            ) {
-                _nettedTrio(p, bucket, r, true, true);
-                return r;
-            }
-        }
 
-        // Caps first (the eligible path computed them for the gate above) — _dualPnlRanges'
-        // overshoot screen reads r.dual.capBuyerMin.
-        if (!eligible) {
-            (r.dual.capBuyerMin, r.dual.capPoolMin, r.dual.capPoolMax) =
-                _dualBoxMinCaps(p);
-        }
+        // Caps first — _dualPnlRanges' overshoot screen reads r.dual.capBuyerMin.
+        (r.dual.capBuyerMin, r.dual.capPoolMin, r.dual.capPoolMax) = _dualBoxMinCaps(p);
         _dualPnlRanges(p, r.dual);
 
         if (eligible && (r.dual.accruedLo != r.dual.accruedHi || r.dual.fairLo != r.dual.fairHi)) {
             // Buyer side reads the COUPLED overshoots (zero ⟺ no member's own cap can bind at any
             // rate/fee evaluation point) — strictly more sound nettings than the box-min
             // capBuyerMin comparison, each exact by the same no-cap-binds premise.
-            // Certificate-pass still implies enumerated-gate-pass PER MARK: cert ranges
-            // over-approximate, so cAccHi ≤ capBuyerMin forces the enumeration's hi under capMin —
-            // the per-mark screen then reports a zero overshoot before any fold or pad runs.
-            // Each mark's clause set is mark-local (the accrued gate cap backs off the pool-side
-            // liquidation reward; the fair bracket never carried it), so a mark nets on its own
-            // clauses while the other keeps its composed bracket.
+            // The accrued pool clause backs capPoolMin off by the pool-side liquidation reward:
+            // netting requires worst loss < capPoolMin - reward, the exact complement of
+            // composeBounds' liqExt trigger, so a netted burn cannot dodge the reward slice the
+            // bracket charges on a member that may already be past the liquidation trigger
+            // (poolBurnPrice invariant; both triggers read aggregates, so both can lag a member's
+            // own by a few atoms, see poolBurnPrice). Each mark's clause set is mark-local (the fair bracket
+            // never carried the reward), so a mark nets on its own clauses while the other keeps
+            // its composed bracket.
             int256 poolCap = safeCast(r.dual.capPoolMin);
             bool accOk = r.dual.accGainOvershoot == 0
                 && r.dual.accruedLo > -_accGateCap(r.dual.capPoolMin, p.liquidationIncentive);
@@ -1625,9 +1677,8 @@ library SwapFormulas {
 
     /// @dev The margined netted trio, written PER MARK: `acc` writes mintUpper/accruedLower and sets
     ///      NETTED_ACCRUED; `fair` writes fairLower and sets NETTED_FAIR. An unflagged mark keeps its
-    ///      zero-default outputs and composes from the bracket. Shared by the certificate route (both
-    ///      marks) and the enumerated gate (each mark on its own clauses); see the gate doc above and
-    ///      nettingMargin.
+    ///      zero-default outputs and composes from the bracket. Each mark nets on its own gate
+    ///      clauses; see the gate doc above and nettingMargin.
     function _nettedTrio(
         DualCornerParams memory p,
         Types.Bucket memory bucket,
@@ -1650,10 +1701,12 @@ library SwapFormulas {
             r.nettedFlags |= NETTED_ACCRUED;
             r.mintUpper = accNet + accruedMargin;
             r.accruedLower = accNet - accruedMargin;
+            r.accruedMargin = am;
         }
         if (fair) {
             r.nettedFlags |= NETTED_FAIR;
             r.fairLower = fairNet - safeCast(fm);
+            r.fairMargin = fm;
         }
     }
 
@@ -1860,18 +1913,20 @@ library SwapFormulas {
     }
 
     /// @dev Composite overshoot: min of two P2′-sound arms. The full fold dominates Σ escapes by
-    ///      premise P2′; the composite arm because a near member's escape is ≤ (nᵢ/N)·over_full
-    ///      (notional linearity of the fold's totals, nᵢ ≤ mass_near ≤ M with the Ceil making the
-    ///      scaled slice ≥ 1 atom whenever over_full > 0) and every far member's profile lies in
-    ///      the clamped box, whose own fold covers it. A genuinely binding member therefore keeps
-    ///      BOTH arms positive — the cap-bind gate stays non-maskable even if a consumer ever
-    ///      switches it to the tightened overshoot.
+    ///      premise P2′. The composite arm: by notional linearity of the fold's totals each member
+    ///      escapes ≤ (nᵢ/N) times its box's fold, so with near mass ≤ M and the rest inside the
+    ///      clamped box, Σ escapes ≤ ((N − M)·over_far + M·over_full)/N = over_far + (M/N)·
+    ///      (over_full − over_far) — the near share is charged only the extra the full box adds
+    ///      (Ceil). A genuinely binding member keeps BOTH arms positive: a far one through over_far,
+    ///      a near one through the Ceil whenever over_full > over_far — so the cap-bind gate stays
+    ///      non-maskable even if a consumer ever switches it to the tightened overshoot.
     function massCapTightOver(uint256 overFull, uint256 overFar, uint256 m, uint256 n)
         internal
         pure
         returns (uint256)
     {
-        uint256 t = Math.mulDiv(m, overFull, n, Math.Rounding.Ceil) + overFar;
+        if (overFar >= overFull) return overFull;
+        uint256 t = overFar + Math.mulDiv(m, overFull - overFar, n, Math.Rounding.Ceil);
         return t < overFull ? t : overFull;
     }
 
@@ -1899,77 +1954,9 @@ library SwapFormulas {
         return 0;
     }
 
-    struct CertState {
-        uint256 eLo; // clamped elapsed at the youngest entry corner
-        uint256 eHi; // clamped elapsed at the oldest entry corner
-        int256 faLo; // fixed-leg family, accrued mark
-        int256 faHi;
-        int256 ffLo; // fixed-leg family, fair mark
-        int256 ffHi;
-        int256 flaLo; // floating-leg family, accrued mark
-        int256 flaHi;
-        int256 flfLo; // floating-leg family, fair mark
-        int256 flfHi;
-        int256 feLo; // fee exclusion (fair mark only)
-        int256 feHi;
-    }
-
-    /// @dev CALM-CERTIFICATE ranges: a decoupled per-leg-family over-approximation of _dualPnlRanges.
-    ///      Containment is per-family, mostly BY CONSTRUCTION: the floating family, the fee
-    ///      exclusion, and the straight-line fixed family evaluate the enumeration's OWN corner
-    ///      helpers at that family's full corner set, so each interval contains every enumerated
-    ///      corner bit-for-bit; dropping corner consistency ACROSS families (the looseness) only
-    ///      widens the assembled intervals. The one lemma-based piece is the compounded fixed base
-    ///      (accruedCompound, honored exactly as the enumeration does — for either rate type),
-    ///      bounded at the extreme folded rates — accruedFixedLeg is
-    ///      monotone in rate on every branch in real arithmetic — where floor rounding can perturb
-    ///      monotonicity; an explicit pad (CERT_COMPOUND_SLACK_*) sized to the exponential error
-    ///      envelope carries the containment argument for that family on its own.
-    ///      Cost: ≤6 deriveRateFromIndex evaluations (the enumeration's hoisted count, 6 only for
-    ///      a maturity-straddling box; cheap mulDiv reconstructions for Cumulative/SpotRate, one
-    ///      lnWad+expWad pair per index corner for SpotCompound's geometric recon) + ≤4
-    ///      compounded-fixed evaluations (vs the enumeration's ≤24, 16 non-straddling; never fires
-    ///      for SpotRate/SpotCompound — no compounded quotes, E613; the kink corner's clamped
-    ///      elapsed equals the tLo corner's, so the fixed family's corner set is unchanged) and
-    ///      linear assembly — no full corner-enumeration loops.
-    ///      Scope: meaningful only on the narrow-band netting-eligible gate path (all three
-    ///      conventions; Spot indices may FALL below entry — containment does not lean on index
-    ///      monotonicity, only on evaluating the enumeration's own corners); callers gate
-    ///      accordingly. `ok=false`
-    ///      (fall back to enumeration) when the folded-rate floor nears the compound branch seam,
-    ///      where cross-branch rate monotonicity is not established — unreachable for narrow-band
-    ///      boxes with sane fees.
-    ///      Differential-fuzzed against the enumeration in CalmCertificate.t.sol over BOTH
-    ///      path-consistent and unconstrained boxes (value boxes are widen-only, so stale boxes
-    ///      reachable after removals need no path consistency); organic fire-rate in CalmCertificateProbe.
-    function certDualRanges(DualCornerParams memory p)
-        internal
-        pure
-        returns (bool ok, int256 accLo, int256 accHi, int256 fairLo, int256 fairHi)
-    {
-        CertState memory s;
-        (, s.eLo) = _elapsedAt(p, p.tHi);
-        (, s.eHi) = _elapsedAt(p, p.tLo);
-        if (!_certFixedFamily(p, s)) return (false, 0, 0, 0, 0);
-        _certFloatFamily(p, s);
-        _certFeeExclusion(p, s);
-        ok = true;
-        if (p.rateType == Types.RateType.BUY_FIXED) {
-            accLo = s.faLo - s.flaHi;
-            accHi = s.faHi - s.flaLo;
-            fairLo = s.ffLo - s.flfHi - s.feHi;
-            fairHi = s.ffHi - s.flfLo - s.feLo;
-        } else {
-            accLo = s.flaLo - s.faHi;
-            accHi = s.flaHi - s.faLo;
-            fairLo = s.flfLo - s.ffHi - s.feHi;
-            fairHi = s.flfHi - s.ffLo - s.feLo;
-        }
-    }
-
     /// @dev The single-profile avgEntryIndex reconstruction for one index corner — MUST mirror the
-    ///      monolith's convention-matched mean bit-for-bit (the byte-identity chain: monolith ↔
-    ///      corner enumeration ↔ certificate all reconstruct through THIS one helper).
+    ///      monolith's convention-matched mean bit-for-bit (the byte-identity chain: monolith and
+    ///      corner enumeration both reconstruct through THIS one helper).
     ///      Cumulative: the harmonic mulDiv roundtrip the monolith reads back from the stored
     ///      inverse moment — the double floor is load-bearing (it is biased ≥ idx generically).
     ///      SpotRate: the arithmetic identity — the monolith computes (n·idx)/n == idx exactly, so
@@ -2002,18 +1989,17 @@ library SwapFormulas {
     ///        - entry-time dip (convex-plus-linear in entry time at a negative base): keyed to
     ///          the floor MAGNITUDE, ≤ notional·ln(1+yLo)²/8 — present even for a degenerate
     ///          (zero-span) all-negative box, so a span-only cover cannot dominate it.
-    ///      Both bounded via ln(1+y)² ≤ 2·y² (valid through |y| ≤ 1/2, the seam-bail region
+    ///      Both bounded via ln(1+y)² ≤ 2·y² (valid through |y| ≤ 1/2, see LIMIT
     ///      below), giving notional·(ySpan² + yLo²)/4 ceil-composed so the integer cover
     ///      dominates the real-arithmetic bound; 0 whenever the folded floor is non-negative —
     ///      the entire E512-clean regime pays nothing. Applied symmetrically at every
-    ///      accrued-range assembly site (enumeration, single-mark reference, certificate fixed
-    ///      family), so the danger gate and the composed bracket consume covered ranges on both
-    ///      routes. LIMIT: ln(1+y)² ≤ 2y² holds only through |y| ≤ 1/2 — the bound under-covers
-    ///      from yLo ≈ 0.53, long before the compound seam (1 + y → 0) at −YEAR/term. The
-    ///      certificate fixed family bails at exactly yLo ≥ 1/2 (_certFixedFamily); the
-    ///      enumeration applies the cover unconditionally and relies on E512 barring any member
-    ///      base at or beyond −½·YEAR/term (≤ −200% at a 90-day term), so no production box can
-    ///      reach the under-covered region. Synthetic containment claims stop at |y| ≤ 1/2.
+    ///      accrued-range assembly site (enumeration, single-mark reference), so the danger gate
+    ///      and the composed bracket consume covered ranges. LIMIT: ln(1+y)² ≤ 2y² holds only
+    ///      through |y| ≤ 1/2 — the bound under-covers from yLo ≈ 0.53, long before the compound
+    ///      seam (1 + y → 0) at −YEAR/term. The enumeration applies the cover unconditionally
+    ///      and relies on E512 barring any member base at or beyond −½·YEAR/term (≤ −200% at a
+    ///      90-day term), so no production box can reach the under-covered region. Synthetic
+    ///      containment claims stop at |y| ≤ 1/2.
     ///      Derivation: scripts/verify_entry_time_monotonicity.py; containment:
     ///      BucketCornerRange.testFuzz_negativeSyntheticBase_escapeBounded; dip witness (raw
     ///      corner values, uncovered): BucketCornerPremise.
@@ -2030,21 +2016,10 @@ library SwapFormulas {
         return safeCast(Math.mulDiv(notional, q, 4 * WAD, Math.Rounding.Ceil));
     }
 
-    /// @dev Unclamped and swapTerm-clamped elapsed for one entry-time corner — the ONE definition
-    ///      shared by every certificate family, matching _dualPnlRanges' derivation exactly.
-    function _elapsedAt(DualCornerParams memory p, uint256 entryTime)
-        private
-        pure
-        returns (uint256 totEl, uint256 el)
-    {
-        totEl = p.currentTime > entryTime ? p.currentTime - entryTime : 0;
-        el = totEl > p.swapTerm ? p.swapTerm : totEl;
-    }
-
     /// @dev Entry-time evaluation set for one box: {tLo, tHi}, plus the maturity-kink point
     ///      tK = currentTime − swapTerm when the box straddles it (tLo < tK < tHi) — the ONE
-    ///      definition shared by both corner enumerations and the certificate families (the
-    ///      byte-identity chain extends through this helper, like _elapsedAt/_reconAvgIdx).
+    ///      definition shared by both corner enumerations (the byte-identity chain extends
+    ///      through this helper, like _reconAvgIdx).
     ///      Lemma: corner PnL is monotone in entryTime on each side of tK — the elapsed clamp
     ///      (el = min(now − t, term)) is the only entry-time nonlinearity, so evaluating both
     ///      box corners plus tK brackets the value over the whole box. The other clamp
@@ -2083,176 +2058,6 @@ library SwapFormulas {
                     ts[2] = tK;
                     nt = 3;
                 }
-            }
-        }
-    }
-
-    /// @dev Fixed-leg family bounds. The rate box is the BASE box (fees ride the separate merged fee box); the straight
-    ///      accrued/fair base legs depend only on (base, elapsed) — joint evaluations keep the
-    ///      accrued+remaining elapsed cancellation a decoupled form would lose — and the monotone
-    ///      linear fee slice is added separately when fees ride this leg (BUY_FIXED; the BUY_FLOATING
-    ///      fixed leg is fee-free, mirroring _cornerFixedAccrued). The compounded accrued base is
-    ///      bounded at the extreme base rates (calculateCompoundAccruedFixedPayment is monotone in
-    ///      rate on every branch) at both elapsed endpoints, plus that same fee slice. Returns false within 2x of the compound branch seam
-    ///      (onePlusY < ~WAD/2): past that margin lnWad's sensitivity (d ln/dy = WAD/onePlusY)
-    ///      outgrows the slack pad's error budget, and at the seam itself cross-branch rate
-    ///      monotonicity is not established — the enumeration handles both exactly.
-    ///      This family needs NO maturity-kink corner (_entryTimeCorners): it depends only on
-    ///      clamped elapsed {eLo, eHi}, and a straddling box's kink corner clamps to elapsed ==
-    ///      swapTerm == eHi (the tLo corner's clamped elapsed) — bitwise-coincident with an
-    ///      evaluation already performed here, so containment of the enumeration's third corner
-    ///      is inherited.
-    function _certFixedFamily(DualCornerParams memory p, CertState memory s) private pure returns (bool) {
-        s.faLo = type(int256).max;
-        s.faHi = type(int256).min;
-        s.ffLo = type(int256).max;
-        s.ffHi = type(int256).min;
-        bool compound = p.accruedCompound;
-        bool feesOnFixed = p.rateType == Types.RateType.BUY_FIXED;
-        int256[2] memory rr = [p.rLo, p.rHi];
-        uint256[2] memory ee = [s.eLo, s.eHi];
-        uint256 na = p.rLo == p.rHi ? 1 : 2;
-        uint256 ng = s.eLo == s.eHi ? 1 : 2;
-        // The rate box is the BASE box now; fees ride the fixed leg on BUY_FIXED (carried as the ONE
-        // merged fee box). The straight-line accrued and fair legs are monotone in the fee sum, so
-        // the low family edge takes fLo and the high edge fHi. Evaluate through the SAME helpers the
-        // enumeration uses at those extreme fee corners — the family then matches the enumeration's
-        // floored per-corner values bit-for-bit (calculateSwapPayment floors base and fee separately,
-        // so re-adding a standalone fee slice would drop up to a wei below the enumeration and break
-        // the superset; folding through the helper avoids that). BUY_FLOATING passes fees the helper
-        // zeroes anyway.
-        // Fee edges as a memory pair rather than two stack scalars — via-IR's stack allocator sits
-        // at its limit in this body, and the array trades two always-live slots for indexed loads.
-        uint256[2] memory ff = [feesOnFixed ? p.fLo : 0, feesOnFixed ? p.fHi : 0];
-        for (uint256 a = 0; a < na; a++) {
-            for (uint256 g = 0; g < ng; g++) {
-                if (!compound) {
-                    int256 accLo = _cornerFixedAccrued(p.notional, rr[a], ff[0], ee[g], p.swapTerm, p.rateType, false);
-                    int256 accHi = _cornerFixedAccrued(p.notional, rr[a], ff[1], ee[g], p.swapTerm, p.rateType, false);
-                    if (accLo < s.faLo) s.faLo = accLo;
-                    if (accHi > s.faHi) s.faHi = accHi;
-                }
-                uint256 rem = p.swapTerm - ee[g];
-                int256 fairLo = _cornerFixedAccrued(p.notional, rr[a], ff[0], ee[g], p.swapTerm, p.rateType, false)
-                    + _cornerFixedRemaining(p.notional, rr[a], ff[0], rem, p.rateType);
-                int256 fairHi = _cornerFixedAccrued(p.notional, rr[a], ff[1], ee[g], p.swapTerm, p.rateType, false)
-                    + _cornerFixedRemaining(p.notional, rr[a], ff[1], rem, p.rateType);
-                if (fairLo < s.ffLo) s.ffLo = fairLo;
-                if (fairHi > s.ffHi) s.ffHi = fairHi;
-            }
-        }
-        if (compound) {
-            // The fold argument is the base box directly (fees ride the separate merged fee box).
-            int256 foldLo = p.rLo;
-            int256 foldHi = p.rHi;
-            if (foldLo < 0 && uint256(-foldLo) * 2 >= Math.mulDiv(WAD, SECONDS_IN_YEAR, p.swapTerm)) {
-                return false; // seam bail with 2x margin — see _negFoldEscapeCover's LIMIT note
-            }
-            int256[2] memory folds = [foldLo, foldHi];
-            uint256 nfold = foldLo == foldHi ? 1 : 2;
-            int256 cLo = type(int256).max;
-            int256 cHi = type(int256).min;
-            for (uint256 a = 0; a < nfold; a++) {
-                for (uint256 g = 0; g < ng; g++) {
-                    int256 v = accruedFixedLeg(p.notional, folds[a], 0, 0, ee[g], p.swapTerm, true);
-                    if (v < cLo) cLo = v;
-                    if (v > cHi) cHi = v;
-                }
-            }
-            // accruedFixedLeg is monotone in the folded rate and in elapsed on every branch only in
-            // real arithmetic: floor rounding can lift an interior fold above the endpoint
-            // evaluations. Pad both compound bounds by the dominating slack (see the
-            // CERT_COMPOUND_SLACK_* doc): the error scales with n·e^x == notional + |payment|, so
-            // sizing off (notional + the larger bound magnitude) tracks the exponential
-            // amplification at any legal (rate, term, notional). The pad plus the negative-fold
-            // escape cover (mirroring the enumeration's — preserves certificate ⊇ enumeration)
-            // carry the containment argument for this family — they are NOT backstopped by
-            // nettingMargin, which pads netted values after the gate and cannot repair a
-            // wrongly-admitted gate pass.
-            uint256 mLo = abs(cLo);
-            uint256 mHi = abs(cHi);
-            int256 slack = safeCast(
-                CERT_COMPOUND_SLACK_FLOOR
-                    + Math.mulDiv(p.notional + (mHi > mLo ? mHi : mLo), CERT_COMPOUND_SLACK_COEFF, WAD)
-            ) + _negFoldEscapeCover(p.notional, foldLo, foldHi, p.swapTerm);
-            s.faLo = cLo - slack
-                + (feesOnFixed ? calculateSwapPayment(p.notional, int256(0), s.eLo, p.fLo, 0) : int256(0));
-            s.faHi = cHi + slack
-                + (feesOnFixed ? calculateSwapPayment(p.notional, int256(0), s.eHi, p.fHi, 0) : int256(0));
-        }
-        return true;
-    }
-
-    /// @dev Floating-leg family bounds: the enumeration's OWN per-corner float values, evaluated with
-    ///      the same helpers at the family's full (index, entryTime[, fee]) corner set — so
-    ///      the intervals contain every enumerated corner bit-for-bit, with no monotonicity lemma.
-    ///      Joint evaluation is essential, not a convenience: the accrued Cumulative payment
-    ///      n·rate·elapsed/YEAR = n·(oracleIndex/idx − 1) is set by the entry-index RATIO (elapsed
-    ///      cancels), while the remaining leg length is set by the entry-TIME corner, so the fair mark
-    ///      pairs a full-ratio accrued payment with the longest remaining leg — a combination any
-    ///      decoupled rate-interval × elapsed-interval box drops (by the window-width fraction at wide
-    ///      boxes, and entirely when a same-block member zero-guards the short-elapsed derivation).
-    ///      The Cumulative cross-term rides inside _cornerFloatRemaining per corner, exactly as in the
-    ///      enumeration. Fees ride this family only on BUY_FLOATING.
-    function _certFloatFamily(DualCornerParams memory p, CertState memory s) private pure {
-        s.flaLo = type(int256).max;
-        s.flaHi = type(int256).min;
-        s.flfLo = type(int256).max;
-        s.flfHi = type(int256).min;
-        bool fees = p.rateType == Types.RateType.BUY_FLOATING;
-        uint256[2] memory aa;
-        aa[0] = _reconAvgIdx(p.notional, p.iLo, p.convention);
-        aa[1] = _reconAvgIdx(p.notional, p.iHi, p.convention);
-        // Degenerate box dimensions collapse to one corner (bitwise-identical duplicates otherwise),
-        // mirroring the enumeration's nX collapse — including its maturity-kink third entry-time
-        // corner (this family is the one where the kink evaluation (totEl, el) = (term, term) is a
-        // genuinely new value; see _entryTimeCorners).
-        (uint256[3] memory tt, uint256 ng) = _entryTimeCorners(p.tLo, p.tHi, p.currentTime, p.swapTerm);
-        uint256 nb = p.iLo == p.iHi ? 1 : 2;
-        // Fee corners precomputed as a memory pair (zeroed off the fee-bearing rate type) and the
-        // remaining-leg length hoisted per entry-time corner: via-IR's stack allocator sits at its
-        // limit in this body, and inner-loop ternaries/subtractions push it over.
-        uint256[2] memory fe = [fees ? p.fLo : 0, fees ? p.fHi : 0];
-        uint256 nc = fees && p.fLo != p.fHi ? 2 : 1;
-        for (uint256 g = 0; g < ng; g++) {
-            (uint256 totEl, uint256 el) = _elapsedAt(p, tt[g]);
-            uint256 rem = p.swapTerm - el;
-            for (uint256 b = 0; b < nb; b++) {
-                int256 rate = (totEl > 0 && aa[b] > 0)
-                    ? deriveRateFromIndex(aa[b], p.oracleIndex, totEl, p.convention)
-                    : int256(0);
-                for (uint256 c = 0; c < nc; c++) {
-                    int256 acc = _cornerFloatAccrued(p.notional, rate, fe[c], el, p.rateType);
-                    if (acc < s.flaLo) s.flaLo = acc;
-                    if (acc > s.flaHi) s.flaHi = acc;
-                    int256 fair = acc
-                        + _cornerFloatRemaining(
-                            p.notional, aa[b], fe[c], rem, p.rateType, p.fairProjectedRate, p.oracleIndex, p.convention
-                        );
-                    if (fair < s.flfLo) s.flfLo = fair;
-                    if (fair > s.flfHi) s.flfHi = fair;
-                }
-            }
-        }
-    }
-
-    /// @dev Fee-exclusion interval over its (fee, entryTime) corners — the same
-    ///      _cornerFeeExclusion the enumeration evaluates, consistent within the leg
-    ///      (remaining tied to entry time).
-    function _certFeeExclusion(DualCornerParams memory p, CertState memory s) private pure {
-        s.feLo = type(int256).max;
-        s.feHi = type(int256).min;
-        uint256[2] memory ff = [p.fLo, p.fHi];
-        (uint256[3] memory tt, uint256 ng) = _entryTimeCorners(p.tLo, p.tHi, p.currentTime, p.swapTerm);
-        uint256 nc = p.fLo == p.fHi ? 1 : 2;
-        for (uint256 c = 0; c < nc; c++) {
-            for (uint256 g = 0; g < ng; g++) {
-                (, uint256 el) = _elapsedAt(p, tt[g]);
-                int256 v = _cornerFeeExclusion(
-                    p.notional, ff[c], tt[g], p.swapTerm - el, p.swapTerm, p.currentTime
-                );
-                if (v < s.feLo) s.feLo = v;
-                if (v > s.feHi) s.feHi = v;
             }
         }
     }
@@ -2303,13 +2108,21 @@ library SwapFormulas {
             // expensive term in the enumeration — depends solely on (index, entryTime), so it is
             // hoisted here: ≤ ni·nt ≤ 6 evaluations (6 only for a maturity-straddling box)
             // regardless of corner count. This is what keeps the full enumeration affordable
-            // (BucketBoundsLib.MAX_CORNERS). Guard and arguments match the monolith's
-            // accrued-floating derivation exactly.
+            // (BucketBoundsLib.MAX_CORNERS). A zero-elapsed corner (tHi == currentTime) derives over
+            // 1s instead of skipping: its index may come from an older member, and the accrued payment
+            // (rate·elapsed/YEAR) is that index's realized growth at any elapsed > 0, so 1s prices it
+            // with no fee or fixed accrual (see _cornerFloatAccrued). An index corner already at the
+            // live index has no growth there and stays exactly 0; deriving it would return the
+            // average-index reconstruction's rounding residual instead.
             int256[2] memory accRates;
             for (uint256 b = 0; b < ni; b++) {
-                accRates[b] = (totalElapsed > 0 && avgIdx[b] > 0)
-                    ? deriveRateFromIndex(avgIdx[b], p.oracleIndex, totalElapsed, p.convention)
+                accRates[b] = avgIdx[b] > 0
+                    ? deriveRateFromIndex(avgIdx[b], p.oracleIndex, totalElapsed > 0 ? totalElapsed : 1, p.convention)
                     : int256(0);
+            }
+            if (totalElapsed == 0) {
+                if (p.iLo == p.oracleIndex) accRates[0] = 0;
+                if (p.iHi == p.oracleIndex) accRates[1] = 0;
             }
 
             // Exactly one leg family carries the fees (fees ride the floating leg on BUY_FLOATING,
@@ -2668,8 +2481,8 @@ library SwapFormulas {
     ///      BucketBoundsLib._boxMinCaps via _absRange: the box-minimum |base rate| drives
     ///      capBuyerMin / capPoolMin, the box-maximum |base rate| drives capPoolMax (the liq-slice term).
     ///      capBuyerMin stays fee-corner-fixed at fLo + the box-min cap surplus (restoring the
-    ///      pair-level collateral basis — see CornerRangeParams.dLo): it feeds only the box-min
-    ///      gates (the calm certificate) — the composition bracket consumes the COUPLED overshoots
+    ///      pair-level collateral basis — see CornerRangeParams.dLo): it feeds only the overshoot
+    ///      screen (hi ≤ capBuyerMin ⟹ zero overshoot) — the composition bracket consumes the COUPLED overshoots
     ///      from _dualPnlRanges. Pool caps stay surplus-free: LP backing is sized off this
     ///      market's own rate (calculateLPCollateral at buySwap).
     function _dualBoxMinCaps(
@@ -2773,6 +2586,8 @@ library SwapFormulas {
         uint256 timeElapsed,
         Types.RateType rateType
     ) private pure returns (int256) {
+        // Zero-elapsed corner: the 1s-derived rate over 1s is the index's realized growth; no fee has accrued.
+        if (timeElapsed == 0) return calculateSwapPayment(n, accruedFloatingRate, 1, 0, 0);
         bool feesOnFloating = rateType == Types.RateType.BUY_FLOATING;
         return calculateSwapPayment(n, accruedFloatingRate, timeElapsed, feesOnFloating ? fee : 0, 0);
     }
@@ -2840,6 +2655,15 @@ library SwapFormulas {
      *      single-profile corner valuations — the conservative bounds are unchanged; only the netted
      *      mark (getPoolSharePrice / the adapter's virtual accrued-only price) gains the correction.
      *
+     *      Accuracy assumes a narrow rate spread. The expansion has no remainder bound, and the open
+     *      high band (Utils.rateBandIndex band 8, above 28%) has no upper rate edge: at spreads of
+     *      hundreds of percent the correction can exceed the members' total accrual and under-mark
+     *      the bucket. BucketBoundsLib's mint/burn bounds bracket the open band and do not depend on
+     *      this mark. Two consumers do: the Conservative virtual share price
+     *      (KairosMarketAdapter.realAssets) and PoolInternalsLib._markActiveBucket, which sizes the
+     *      forced-exit vesting reserve. Accepted limitation: open-band rate spreads are kept within
+     *      the measured range operationally; this is not enforced on-chain.
+     *
      *      Revert-free: an out-of-domain center (onePlusY ≤ 0, exp overflow, X+1 ≤ 0) returns 0, so the
      *      mark degrades to the uncorrected aggregate rather than reverting a view/NAV path — the same
      *      conservative fallback calculateCompoundAccruedFixedPayment itself takes. Caller guarantees
@@ -2878,7 +2702,17 @@ library SwapFormulas {
         // weightedRateSq = Σ N·baseRate²/WAD ⇒ mean(baseRate²) = weightedRateSq·WAD/n.
         int256 varB = safeCast(Math.mulDiv(bucket.weightedRateSq, WAD, n)) - baseRateAgg * baseRateAgg;
         int256 covBt = bucket.weightedRateTime / safeCast(n) - baseRateAgg * safeCast(avgEntryTime);
-        int256 varT = safeCast(bucket.weightedTimeSq / n) - safeCast(avgEntryTime * avgEntryTime);
+        // Fused Var(t), same construction as nettingMargin: the split-division form floors at
+        // epoch-scale t̄ and fabricates a positive g_tt term. Plain floor here: the ≤1 s² it drops
+        // is worth ½·g_tt·n, below an atom on any book, so the rounding direction is immaterial
+        // (this mark feeds mintUpper and accruedLower alike — there is no one-sided safe direction).
+        int256 varT;
+        {
+            uint256 wetSqOverN = Math.mulDiv(bucket.weightedEntryTime, bucket.weightedEntryTime, n);
+            varT = bucket.weightedTimeSq > wetSqOverN
+                ? safeCast((bucket.weightedTimeSq - wetSqOverN) / n)
+                : int256(0);
+        }
 
         // Coefficients (WAD-scaled). g_BB = g·(s/T)·u'²·(s/T − 1) < 0; g_Bt = −g·(u'/T)·(X + 1) < 0;
         // g_tt = g·(u/T)² > 0. Division by term floors tiny per-second factors (negligible for g_tt/g_Bt).
@@ -2908,7 +2742,7 @@ library SwapFormulas {
     ///        - ACCRUED (mint/anchor) mark: the compound convexity correction is applied, leaving only the
     ///          irregular higher-order tail — ~40× smaller than fair but non-monotone in rate (worst
     ///          observed ~0.19× base) and two-directional. `accruedMargin` ships at 0.5× base + 1/8 linear
-    ///          (≥2.6× the worst observed) → ADD to the mint upper and SUBTRACT from the accrued burn lower,
+    ///          (≥2.6× the worst observed entry-time tail; see the rate-dispersion gap below) → ADD to the mint upper and SUBTRACT from the accrued burn lower,
     ///          so netting can neither under-value the mint (LP dilution) nor over-value the accrued burn.
     ///      Both terms are dust below ~1d and grow O(bucketInterval²); the accrued term only breaches dust
     ///      past ~3d, which is exactly the wide-withdraw-bucket regime this unlocks. Applied on all three
@@ -2919,13 +2753,31 @@ library SwapFormulas {
     ///      NOTIONAL-PROPORTIONAL quantization (WAD-log ulps scale with the payment, unlike the
     ///      RAY-quantized unsigned moments), covered by the n-scaled dust term below.
     ///
+    ///      KNOWN GAP — RATE DISPERSION: the accrued margin is keyed to Var(t) only. The compound
+    ///      convexity correction stops at second order in (B, t), so the third-order tail of a
+    ///      Cumulative BUY_FIXED cohort spread across its rate band (dominated by the mixed rate×time
+    ///      terms) is NOT covered, and can push mintUpper/accruedLower past the exact member sum in
+    ///      either direction. BUY_FLOATING's fixed leg is linear and unaffected. Closing it needs a
+    ///      provable remainder term over the rate box; accepted, as the measured worst case stays
+    ///      within a few bp of locked LP backing through 1y terms.
+    ///
+    ///      KNOWN GAP — ENTRY-TIME TRUNCATION: avgEntryTime floors weightedEntryTime / lpNotional, so
+    ///      timeRemainingBase runs up to 1s short of the cohort's exact weighted remaining tenor and
+    ///      the BUY_FIXED fair mark under-states the projected floating leg by under one second of
+    ///      it (n·ρ_proj·1s/YEAR). The linear tail is keyed to the entry rate, so once ρ_proj climbs
+    ///      to roughly 3× the cohort's entry rate it can stop covering that second and NETTED_FAIR
+    ///      can price fairLower slightly above the exact member sum. Supported market parameters
+    ///      keep it covered; it needs very short terms, high leverage and notional far above pool
+    ///      backing to matter, which curators should avoid (SCOPE_ASSUMPTIONS.md).
+    ///
     ///      DECOUPLED-RATE COVER (absProjRateWad, fairCrossWad): the entry-rate base under-covers
     ///      when the fair projection / realized index growth decouple from the cohort's entry rates
     ///      (rates moved after entry — the bucket keeps its entry band while ρ_proj and the window
     ///      growth are unconstrained). Two fair-leg leak families need decoupled keys:
     ///        - remaining-leg Jensen: scales with ρ_proj²·Var(t), so the FAIR quadratic base is
     ///          keyed to max(entryRate, |ρ_proj|) (the accrued base stays entry-keyed — the accrued
-    ///          mark has no projected leg);
+    ///          mark has no projected leg). Sized for a single compounding rate; the extra curvature
+    ///          of a blended base-rate curve is not bounded here (see calculateBucketUnrealizedPnL);
     ///        - growth cross-term: N·ρ_proj·Cov(g, rem)/Y with |Cov(g, rem)| ≤ (gSpread/2)·σ_t —
     ///          distribution-free (Cauchy–Schwarz; g's range is bracketed by the entry-index box) —
     ///          covered by covBound = n·fairCrossWad·σ_t/(2·YEAR), fairCrossWad = |ρ_proj|·gSpread/WAD
@@ -2951,13 +2803,24 @@ library SwapFormulas {
         // SpotCompound coverage additionally leans on SPOT_COMPOUND_NETTING_INDEX_FLOOR: it caps
         // the geometric roundtrip's integer-RAY quantization (~n/geoMean) at n·1e-24 on every
         // netted bucket, far inside the per-member floor.
+        // Cumulative scale limit: each member adds floor(n·RAY/I) to weightedInverseIndex and the
+        // harmonic entry index is re-divided from that floored sum, overstating it and misvaluing
+        // the float leg by < memberCount·I_now/RAY atoms. The flat floor covers this only while the
+        // live reference index stays ≤ 32·RAY (half the floor; CumulativeIndexScaleEnvelope pins
+        // it). Supported sources sit near or below RAY; a source that can approach the limit must
+        // not back a Cumulative market (SCOPE_ASSUMPTIONS.md §2). Single-member buckets carry no
+        // dust; their round trip is < I/RAY atoms.
         uint256 dust = bucket.memberCount * NETTING_DUST_PER_MEMBER + Math.mulDiv(n, NETTING_DUST_NOTIONAL_WAD, WAD);
-        // Var(t) = E[t²] − E[t]² from the stored second moment (sec²). Homogeneous entry time → 0.
-        uint256 avgT = bucket.weightedEntryTime / n;
-        uint256 eT2 = bucket.weightedTimeSq / n;
-        uint256 avgT2 = avgT * avgT;
-        if (eT2 <= avgT2) return (dust, dust);
-        uint256 varT = eT2 - avgT2;
+        // Var(t) = (Σn·t² − (Σn·t)²/n) / n, fused into one final division (sec²). Homogeneous entry
+        // time → 0. Dividing the two moments separately would floor each at epoch-scale t̄, inflating
+        // Var(t) by up to ~2·t̄ — a phantom multi-hour entry spread dwarfing any real in-window
+        // variance. mulDiv keeps (Σn·t)² exact at 512 bits and cannot revert on this path: by
+        // Cauchy–Schwarz (Σn·t)² ≤ n·Σn·t², so the quotient is bounded by weightedTimeSq, which
+        // fits uint256 by construction. ceilDiv rounds the single remaining division against the
+        // netting, so the margin can only widen.
+        uint256 wetSqOverN = Math.mulDiv(bucket.weightedEntryTime, bucket.weightedEntryTime, n);
+        if (bucket.weightedTimeSq <= wetSqOverN) return (dust, dust);
+        uint256 varT = Math.ceilDiv(bucket.weightedTimeSq - wetSqOverN, n);
         // Distribution-free fair cross cover: n·fairCross·σ_t/(2·YEAR) (decoupled-rate note above).
         // Zero cross-term (Spot conventions; accrued-only callers) short-circuits the sqrt.
         uint256 covBound = fairCrossWad == 0

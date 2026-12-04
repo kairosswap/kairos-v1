@@ -327,6 +327,9 @@ contract UpgradableSidedPremiumOracleTest is Test {
     function test_supportsInterface_advertisesIRateOracle() public view {
         assertTrue(upWrapper.supportsInterface(type(IRateOracle).interfaceId));
         assertTrue(upWrapper.supportsInterface(type(IOracleMetadata).interfaceId));
+        // Passthrough: a posted premium oracle has nothing to poke, so neither does its wrapper.
+        assertFalse(upWrapper.supportsInterface(type(IPokeable).interfaceId), "premium wrapper is not pokeable");
+        assertFalse(loWrapper.supportsInterface(type(IPokeable).interfaceId), "premium wrapper is not pokeable");
     }
 
     function test_requiredDownstreamInterface_isDualSided() public view {

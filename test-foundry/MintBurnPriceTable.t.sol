@@ -57,6 +57,8 @@ contract MintBurnPriceTableTest is BaseTest {
             LEV, TERM, 0.01e18, 0.7e18, 0.05e18, true, DEFAULT_EARLY_EXIT_FEE, DEFAULT_LIQ_INCENTIVE,
             // E729: interval >= TERM/MAX_ACTIVE_WINDOWS = 90d/6 = 15 days; 32 buckets >= 90/15 + 1 = 7 (E705).
             32, 15 days, address(rpO), address(rpO), false, 1, Types.RateConvention.Cumulative,
+            0, // buyRateLimitWad
+            false, // capEarlyExitGain
             address(0), 0, type(uint256).max
         );
     }

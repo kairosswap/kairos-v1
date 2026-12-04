@@ -3,9 +3,10 @@ pragma solidity 0.8.34;
 
 import "@pythnetwork/pyth-sdk-solidity/IPyth.sol";
 import "@pythnetwork/pyth-sdk-solidity/PythStructs.sol";
+import { ERC165 } from "@openzeppelin/contracts/utils/introspection/ERC165.sol";
 import "../../interfaces/External.sol";
 
-contract PythAdapter is IRateOracle {
+contract PythAdapter is ERC165, IRateOracle {
     IPyth public immutable pyth;
     bytes32 public immutable priceId;
     uint256 public immutable maxAge;
@@ -76,7 +77,8 @@ contract PythAdapter is IRateOracle {
     ///         `MIN_RATE_FLOOR_BOUND` to disable the clamp — acceptable only for a feed that
     ///         backs no spot-convention market.
     int256 public immutable minRateWad;
-    string public description = "Pyth Rate Oracle";
+    /// @notice Set once at construction; there is no default (the constructor always assigns).
+    string public description;
 
     /// @param _confDenominatorFloorWad Confidence-gate denominator floor in percentage-wad
     ///        units — see `confDenominatorFloorWad` for how to choose it (1e16 = one
@@ -214,33 +216,14 @@ contract PythAdapter is IRateOracle {
         return 18;
     }
 
-    /// @notice No-op retained for legacy `IKairosOracleBeta`-shaped tooling.
-    /// @dev Not part of `IRateOracle` (which adds only `getRate` on top of `IOracleMetadata`), so
-    ///      nothing on the SwapCore path calls it. Pyth adapters read from the external feed and
-    ///      have no settable rate.
-    function setReferenceRate(int256 newRate) external {}
-
-    // function latestRoundData()
-    //     external
-    //     view
-    //     returns (
-    //         uint80 roundId,
-    //         int256 answer,
-    //         uint256 startedAt,
-    //         uint256 updatedAt,
-    //         uint80 answeredInRound
-    //     )
-    // {
-    //     (int256 rate, ) = this.getRate();  // Will revert if invalid
-
-    //     PythStructs.Price memory pythPrice = pyth.getPriceUnsafe(priceId);
-
-    //     return (
-    //         uint80(pythPrice.publishTime),
-    //         rate,
-    //         pythPrice.publishTime,
-    //         pythPrice.publishTime,
-    //         uint80(pythPrice.publishTime)
-    //     );
-    // }
+    /// @inheritdoc ERC165
+    /// @dev Both ids are advertised because `BaseUpgradableOracleWrapper` probes them
+    ///      separately: `type(IRateOracle).interfaceId` covers only `getRate()`, since
+    ///      Solidity excludes inherited functions from an interface's id.
+    function supportsInterface(bytes4 interfaceId) public view virtual override(ERC165) returns (bool) {
+        return
+            interfaceId == type(IOracleMetadata).interfaceId ||
+            interfaceId == type(IRateOracle).interfaceId ||
+            super.supportsInterface(interfaceId);
+    }
 }

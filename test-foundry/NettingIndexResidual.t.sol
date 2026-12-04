@@ -1690,24 +1690,27 @@ contract NettingIndexResidual is BaseTest {
     }
 
     /// Mirror of _activeBucketBounds' compose branch: the clear-bit mark's bracket from the SAME
-    /// dual range the netted mark consumed.
+    /// dual range the netted mark consumed, intersected with the clamp envelope of that range.
     function _pmComposed(
         SwapFormulas.BucketPriceResult memory pr,
         Types.Bucket memory agg,
         uint256 liqInc,
         bool accruedOnly
     ) internal pure returns (int256 lo, int256 hi) {
-        if (accruedOnly) {
-            (lo, hi) = BucketBoundsLib.composeBounds(
-                pr.dual.accruedLo, pr.dual.accruedHi, pr.dual.accGainOvershoot, pr.dual.capPoolMin,
-                pr.dual.capPoolMax, agg.memberCount, liqInc, true, agg.totalBuyerCollateral, agg.totalPoolBacking
-            );
-        } else {
-            (lo, hi) = BucketBoundsLib.composeBounds(
-                pr.dual.fairLo, pr.dual.fairHi, pr.dual.fairGainOvershoot, pr.dual.capPoolMin,
-                pr.dual.capPoolMax, agg.memberCount, liqInc, false, agg.totalBuyerCollateral, agg.totalPoolBacking
-            );
-        }
+        (int256 pnlLo, int256 pnlHi, uint256 over) = accruedOnly
+            ? (pr.dual.accruedLo, pr.dual.accruedHi, pr.dual.accGainOvershoot)
+            : (pr.dual.fairLo, pr.dual.fairHi, pr.dual.fairGainOvershoot);
+        (lo, hi) = BucketBoundsLib.composeBounds(
+            pnlLo, pnlHi, over, pr.dual.capPoolMin, pr.dual.capPoolMax, agg.memberCount, liqInc, accruedOnly,
+            agg.totalBuyerCollateral, agg.totalPoolBacking
+        );
+        (int256 eLo, int256 eHi) = BucketBoundsLib.clampEnvelope(
+            pnlLo, pnlHi, pr.dual.capBuyerMin, pr.dual.capPoolMin, pr.dual.capPoolMax, agg.memberCount, liqInc,
+            accruedOnly, agg.totalBuyerCollateral, agg.totalPoolBacking
+        );
+        if (eLo > lo) lo = eLo;
+        if (eHi < hi) hi = eHi;
+        if (lo > hi) lo = hi;
     }
 
     /// Exact per-member individually-clamped sums, both marks — each member valued through the

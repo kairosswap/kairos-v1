@@ -56,6 +56,8 @@ contract ProdBucketNettingTax is BaseTest {
             address(refO), address(baseO), address(floatBaseO), address(token),
             LEV, TERM, slopeWad, 0.7e18, 0, true, DEFAULT_EARLY_EXIT_FEE, DEFAULT_LIQ_INCENTIVE,
             27, BI, address(rpO), address(rpO), false, 1, Types.RateConvention.Cumulative,
+            0, // buyRateLimitWad
+            false, // capEarlyExitGain
             address(0), 0, type(uint256).max
         );
         vm.warp(BI * 1000);

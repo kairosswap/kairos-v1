@@ -77,9 +77,10 @@ contract LpRoundTripTaxCeiling is HonestLpBookBase {
     /// @dev Both-fail regime end-to-end: the up-shock book (5% -> 8% at day 45) puts bands 1-3
     ///      pool-side fair-bound with buyer-gain overshoots accumulating — by day 75 the book
     ///      carries a genuinely cap-bound population that must pay the conservative bracket
-    ///      (measured 276 bps; netting it would be value extraction from staying LPs, the
-    ///      CAND-003 class). A consumer that spuriously nets both-fail buckets collapses the
-    ///      spread far below the floor.
+    ///      (measured 80 bps with the clamp envelope; netting it would be value extraction from
+    ///      staying LPs, the CAND-003 class). A consumer that spuriously nets both-fail buckets
+    ///      collapses the spread to the calm-like 39-48 bps the accOk-only book measures, below
+    ///      the floor.
     function test_bothFail_regime_paysBracketThroughRealConsumer() public {
         notionalAmt = 150_000e6;
         lpSupply = 50_000e6;
@@ -91,7 +92,7 @@ contract LpRoundTripTaxCeiling is HonestLpBookBase {
         (uint256 mintP, uint256 fairP, uint256 burnP) = _probeAt(75);
         assertTrue(swapCore.anyBucketCapBinds(mkt), "regime: accrued overshoots must exist post-onset");
         int256 spreadBps = ((int256(mintP) - int256(burnP)) * 10_000) / int256(fairP);
-        assertGe(spreadBps, 150, "both-fail book must pay the conservative bracket (no spurious netting)");
+        assertGe(spreadBps, 60, "both-fail book must pay the conservative bracket (no spurious netting)");
         assertLe(spreadBps, 400, "both-fail bracket wider than every measurement on this book");
     }
 }

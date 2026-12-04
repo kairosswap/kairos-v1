@@ -4,7 +4,7 @@ pragma solidity 0.8.34;
 import "forge-std/Test.sol";
 import { RiskRateOracle } from "../contracts/oracles/RiskRateOracle.sol";
 import { BaseTimelockedOracle } from "../contracts/oracles/BaseTimelockedOracle.sol";
-import { IDualSidedPremiumOracle, IOracleMetadata, ITenorRateOracle } from "../contracts/interfaces/External.sol";
+import { IDualSidedPremiumOracle, IOracleMetadata, IPokeable, ITenorRateOracle } from "../contracts/interfaces/External.sol";
 
 /// @notice Foundry port of the core RiskRateOracle scenarios from
 ///         test/contract/RiskRateOracle.test.ts: constructor config, dual-sided
@@ -148,6 +148,7 @@ contract RiskRateOracleCoreTest is Test {
         assertTrue(oracle.supportsInterface(type(ITenorRateOracle).interfaceId), "ITenorRateOracle");
         assertTrue(oracle.supportsInterface(0x01ffc9a7), "ERC-165 itself");
         assertFalse(oracle.supportsInterface(0xffffffff), "0xffffffff must be false");
+        assertFalse(oracle.supportsInterface(type(IPokeable).interfaceId), "posted premium: nothing to poke");
     }
 
     function test_constructor_revertsOnZeroMaxAge() public {
@@ -578,6 +579,44 @@ contract RiskRateOracleCoreTest is Test {
             BaseTimelockedOracle.UpdateTooFrequent.selector, t, oracle.minUpdateIntervalSec()
         ));
         oracle.postRiskPremiums(_tenors(), curveB, curveB, t, deadline, sigB);
+    }
+
+    // ── Forced bounds activation: replay floor ─────────────────────────
+
+    /// @dev A forced activation wipes the stored `updatedAt`s and `lastObservedAt`, switching off
+    ///      the cooldown and per-tenor ordering. A superseded report that is still in bounds and
+    ///      unexpired must not land again; a fresh recovery post still lands in one step.
+    function test_forcedBoundsActivation_rejectsReplayOfSupersededReport() public {
+        oracle.queueRateBoundsChange(MIN_BOUND, 0.07e18);
+        uint256 tA = SETUP_TIME + oracle.SIGNER_TIMELOCK();
+        uint256 tB = tA + 10 minutes;
+
+        vm.warp(tA);
+        int256[] memory reportA = _flat(0.065e18);
+        bytes[] memory sigsA = _sign(reportA, reportA, tA, tA + 1 hours);
+        oracle.postRiskPremiums(_tenors(), reportA, reportA, tA, tA + 1 hours, sigsA);
+
+        vm.warp(tB);
+        _postAt(_flat(0.08e18), _flat(0.08e18), tB, tB + 1 hours); // breaches the queued 7% cap
+
+        oracle.activateRateBoundsChange(true);
+        assertEq(oracle.lastObservedAt(), 0, "forced reset cleared the cooldown anchor");
+        (, bool validAfterReset) = oracle.getUpRateByTenor(TENOR_7D);
+        assertFalse(validAfterReset, "forced reset cleared the stored rates");
+        assertEq(oracle.highestObservedAt(), tB, "replay floor survives the reset");
+
+        // Report A is in the new bounds, inside maxAge and before its deadline: only the
+        // replay floor stops it.
+        vm.expectRevert(abi.encodeWithSelector(BaseTimelockedOracle.ObservationNotAfterHighest.selector, tA, tB));
+        oracle.postRiskPremiums(_tenors(), reportA, reportA, tA, tA + 1 hours, sigsA);
+
+        // Fresh recovery far below the breached rate: delta and cadence checks stay skipped.
+        vm.warp(tB + 1);
+        _postAt(_flat(0.01e18), _flat(0.01e18), tB + 1, tB + 1 + 1 hours);
+        (int256 up, bool ok) = oracle.getUpRateByTenor(TENOR_7D);
+        assertTrue(ok, "recovery post landed");
+        assertEq(up, 0.01e18, "recovery rate stored");
+        assertEq(oracle.highestObservedAt(), tB + 1, "floor advances with the recovery post");
     }
 
     // ── observedAt (audit L-11) ────────────────────────────────────────

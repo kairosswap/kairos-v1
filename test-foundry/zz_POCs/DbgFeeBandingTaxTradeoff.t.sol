@@ -95,7 +95,7 @@ contract DbgFeeBandingTaxTradeoff is BaseTest {
             address(refO), address(baseO), address(floatBaseO), address(token),
             LEV, TERM, SLOPE, 0.7e18, 0, false, DEFAULT_EARLY_EXIT_FEE, DEFAULT_LIQ_INCENTIVE,
             NBUCK, BI, address(rpO), address(rpO), false, 1,
-            Types.RateConvention.Cumulative, address(0), 0, type(uint256).max
+            Types.RateConvention.Cumulative, 0, false, address(0), 0, type(uint256).max
         );
         _supplyCollateral(lp1, mkt, LP_SUPPLY);
         _advanceAndPoke(1 hours + 1); // season the seed (near-zero utilization fee on subsequent buys)

@@ -13,6 +13,7 @@ import { Math } from "@openzeppelin/contracts/utils/math/Math.sol";
 contract EarlyExitSettlementHarness {
     Types.Market internal market;
     Types.SwapPosition internal swap;
+    mapping(bytes32 => bool) internal earlyExitGainCapped;
 
     function configure(
         Types.RateType rateType,
@@ -30,6 +31,10 @@ contract EarlyExitSettlementHarness {
         swap.entryFloatingIndex = 1e27;
     }
 
+    function setGainCapped(bool capped) external {
+        earlyExitGainCapped[swap.marketId] = capped;
+    }
+
     function settle(
         uint256 swapDuration,
         int256 currentFloatingRate,
@@ -42,7 +47,8 @@ contract EarlyExitSettlementHarness {
             currentFloatingRate,
             projectedRate,
             1e27,
-            Types.RateConvention.SpotRate
+            Types.RateConvention.SpotRate,
+            earlyExitGainCapped
         );
     }
 }
@@ -110,6 +116,20 @@ contract M04EarlyExitFeeOverflowResolvedTest is Test {
         assertFalse(buyerOwes, "pool side should retain the netted fee");
         assertEq(netObligation, 0, "100% fee should net the receipt to zero");
         assertGt(earlyExitFee, type(uint256).max / WAD, "not in overflow regime");
+    }
+
+    /// Pool-pays on an earlyExitGainCapped market at extreme scale: the pool retains the whole net
+    /// as the fee with no fee multiply on this branch, so it stays computable where the old checked
+    /// multiply overflowed.
+    function test_M04_gainCappedPoolPaysSurvivesOverflowRegime() public {
+        harness.configure(Types.RateType.BUY_FIXED, YEAR, FEE_1PCT, 1e50, 0);
+        harness.setGainCapped(true);
+
+        (uint256 netObligation, bool buyerOwes, uint256 earlyExitFee) = harness.settle(YEAR / 2, 1e30, 1e30);
+
+        assertFalse(buyerOwes, "pool should owe the floating leg");
+        assertEq(netObligation, 0, "capped early-exit receipt: nothing paid out");
+        assertGt(earlyExitFee, type(uint256).max / FEE_1PCT, "not in overflow regime");
     }
 
     /// Ordinary magnitudes are byte-identical to the old formula: mulDiv floors exactly like

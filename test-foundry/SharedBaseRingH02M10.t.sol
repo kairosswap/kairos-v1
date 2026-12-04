@@ -5,7 +5,7 @@ import "./base/BaseTest.sol";
 import "../contracts/lib/Errors.sol";
 import { SwapFormulas } from "../contracts/lib/SwapFormulas.sol";
 import { ICumulativeRateOracle, IPokeable } from "../contracts/interfaces/External.sol";
-import { CumulativeIndexBorrowAave } from "../contracts/oracles/cumulativeIndex/CumulativeIndexBorrowAave.sol";
+import { CumulativeIndexBorrowAave, IAavePool } from "../contracts/oracles/cumulativeIndex/CumulativeIndexBorrowAave.sol";
 import { IndexBaseRateV1, RawIndexBaseRateV1 } from "../contracts/oracles/BaseRateAverageIndex/IndexBaseRateV1.sol";
 import { AaveBaseBorrowRateMinimum } from "../contracts/oracles/BaseRateAverageIndex/AaveBaseBorrowRateMinimum.sol";
 import { IBaseRateMinimum } from "../contracts/oracles/BaseRateAverageIndex/IBaseRateMinimum.sol";
@@ -17,6 +17,12 @@ contract SharedRingAavePool {
     constructor(uint256 initialIndex) { variableDebtIndex = initialIndex; }
     function setVariableDebtIndex(uint256 newIndex) external { variableDebtIndex = newIndex; }
     function getReserveNormalizedVariableDebt(address) external view returns (uint256) { return variableDebtIndex; }
+    // Nonzero scaled debt keeps the adapter on the projected-index path; the pool is its own debt token.
+    function scaledTotalSupply() external pure returns (uint256) { return 1; }
+    function getReserveData(address) external view returns (IAavePool.ReserveDataLegacy memory r) {
+        r.variableBorrowIndex = uint128(variableDebtIndex);
+        r.variableDebtTokenAddress = address(this);
+    }
 }
 
 contract SharedRingAaveStrategy {
@@ -27,8 +33,12 @@ contract SharedRingAaveStrategy {
 
 contract SharedRingAaveDataProvider {
     address public immutable strategy;
-    constructor(address strategy_) { strategy = strategy_; }
+    address public immutable variableDebtToken;
+    constructor(address strategy_, address variableDebtToken_) { strategy = strategy_; variableDebtToken = variableDebtToken_; }
     function getInterestRateStrategyAddress(address) external view returns (address) { return strategy; }
+    function getReserveTokensAddresses(address) external view returns (address, address, address) {
+        return (address(0), address(0), variableDebtToken);
+    }
 }
 
 /// @title SharedBaseRingH02M10Test
@@ -64,7 +74,7 @@ contract SharedBaseRingH02M10Test is BaseTest {
         pool = new SharedRingAavePool(RAY);
         source = new CumulativeIndexBorrowAave(address(pool), asset, "shared-ring aave source");
         SharedRingAaveStrategy strat = new SharedRingAaveStrategy(0.02e27);
-        floor = new AaveBaseBorrowRateMinimum(address(new SharedRingAaveDataProvider(address(strat))), asset);
+        floor = new AaveBaseBorrowRateMinimum(address(new SharedRingAaveDataProvider(address(strat), address(pool))), asset);
     }
 
     // ── Helpers ───────────────────────────────────────────────────────────
@@ -106,6 +116,8 @@ contract SharedBaseRingH02M10Test is BaseTest {
             false,
             1,
             Types.RateConvention.Cumulative,
+            0, // buyRateLimitWad
+            false, // capEarlyExitGain
             address(0), // expectedFeeToken
             0, // maxFeeAmount
             type(uint256).max // deadline

@@ -69,6 +69,8 @@ interface ISwapCore {
         bool lpWhitelistEnabled,
         uint88 minCollateral,
         Types.RateConvention rateConvention,
+        uint64 buyRateLimitWad,
+        bool capEarlyExitGain,
         address expectedFeeToken,
         uint256 maxFeeAmount,
         uint256 deadline
@@ -81,7 +83,7 @@ interface ISwapCore {
         uint256 collateralAmount,
         address onBehalfOf,
         uint256 minSharesOut
-    ) external;
+    ) external returns (uint256 sharesMinted, uint256 positionValue);
     function withdrawCollateral(
         bytes32 marketId,
         uint256 amount,
@@ -90,6 +92,14 @@ interface ISwapCore {
         uint256 minCollateralOut,
         uint256 maxSharesToRedeem
     ) external returns (uint256);
+    function withdrawCollateralWithValuation(
+        bytes32 marketId,
+        uint256 amount,
+        uint256 minCollateralOut,
+        uint256 maxSharesToRedeem,
+        bool permissionless,
+        uint256 leakToleranceWad
+    ) external returns (uint256 withdrawn, uint256 sharesRedeemed, uint256 positionValue);
 
     // ============ Swap Functions ============
 
@@ -107,6 +117,9 @@ interface ISwapCore {
     function makePayment(
         bytes32[] calldata swapIds
     ) external returns (Types.SettlementResult[] memory results);
+    /// @notice On an earlyExitGainCapped market, pays each position at most its collateral +
+    ///         liquidation bounty: a buyer-favorable net is retained by the pool, so an early exit can
+    ///         only realize losses. Elsewhere a buyer who is owed receives the net less the fee.
     function exitSwapEarly(
         Types.ExitRequest[] calldata requests,
         address onBehalfOf
@@ -124,6 +137,7 @@ interface ISwapCore {
     function transferMarketOwnership(bytes32 marketId, address newOwner) external;
     function acceptMarketOwnership(bytes32 marketId) external;
     function terminateMarket(bytes32 marketId) external;
+    function setBuyRateLimit(bytes32 marketId, uint64 maxWad) external;
 
     // ============ Storage Access ============
 

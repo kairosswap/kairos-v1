@@ -2,7 +2,7 @@
 pragma solidity 0.8.34;
 
 import { Types } from "../interfaces/Types.sol";
-import { IERC20Decimals, IKairosOracle, IRateOracle, ITenorRateOracle, ICumulativeRateOracle, ICompoundedTenorQuote, ISharedRingBaseRate } from "../interfaces/External.sol";
+import { IRateOracle, ITenorRateOracle, ICumulativeRateOracle, ICompoundedTenorQuote, ISharedRingBaseRate } from "../interfaces/External.sol";
 import { SwapFormulas } from "./SwapFormulas.sol";
 import { Errors } from "./Errors.sol";
 import { IERC20 } from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
@@ -12,7 +12,6 @@ import { SafeCast } from "@openzeppelin/contracts/utils/math/SafeCast.sol";
 import { RateIndexLib } from "./RateIndexLib.sol";
 import { OraclePokeLib } from "./OraclePokeLib.sol";
 import { PoolInternalsLib } from "./PoolInternalsLib.sol";
-import { Admin } from "../Admin.sol";
 
 /// @dev Minimal self-call surface for the expired-swap view fallback in `getSwapNetAmount`.
 ///      Declared locally (rather than importing the full `ISwapCore`) to avoid colliding with
@@ -57,7 +56,9 @@ library Utils {
     /// short-circuit (BucketBoundsLib.DUST_BUCKET_DIVISOR) prices economically-negligible buckets at
     /// their own aggregate-collateral bracket for ~2 SLOADs each, so minimum-collateral spam cannot
     /// inflate the scan. Affects ONLY LP supply/withdraw (buys, liquidations and settlement are
-    /// per-swap), and the book self-cleans at expiry. Within-bucket
+    /// per-swap). The ceiling rests on E415: occupancy clears only when a bucket's last swap leaves,
+    /// never on the passage of time, so only the gate keeps expired cohorts out of the scan — readers
+    /// outside it do not inherit the bound. Within-bucket
     /// entry-index/time variance carries no accuracy requirement at any width — it is covered by
     /// SwapFormulas.nettingMargin + the varB convexity correction (see lp-withdraw-tax-findings.md) —
     /// so this constant is purely a gas ceiling.
@@ -245,8 +246,11 @@ library Utils {
      *      pool, and the Spot conventions settle the floating leg linearized (see
      *      SwapFormulas.deriveRateFromIndex) so a bumped quote misprices either slot. A
      *      missing/reverting attestation fails closed only on Cumulative, where both quote
-     *      shapes are plausible and every oracle must declare; on Spot conventions the
-     *      un-bumped shape is the only correct one, so unattested oracles pass. The gate
+     *      shapes are plausible and every oracle must declare; on Spot conventions only an
+     *      explicit bump is rejected, so unattested oracles pass. A Spot slot needs a simple
+     *      annual rate, which no attestation certifies: an un-bumped continuously compounded
+     *      quote (e.g. RawIndexBaseRateV1) also passes, so quote representation on Spot
+     *      markets rests on the creator's oracle choice. The gate
      *      validates attestations, not behavior, and binds at creation; interim accrual then
      *      derives its curve shape from the market's own convention and side (see
      *      _calculateAccruedPayments), so a post-creation change in the oracle's attestation
@@ -383,7 +387,7 @@ library Utils {
      *        swapTerm, rateType, utilFeeSlopeWad, kinkUtilization, maxKinkFeeWad,
      *        earlyExitAllowed, earlyExitFee, liquidationIncentive, numBuckets, bucketInterval,
      *        riskPremiumOracle, lpWhitelistEnabled, minCollateral, rateConvention,
-     *        timestamp, nonce.
+     *        earlyExitGainCapped, timestamp, nonce.
      *
      *      `params.correspondingMarketId` is the one field deliberately NOT hashed, and cannot
      *      be: the paired fixed/floating IDs are mutually referential, so each is still
@@ -409,7 +413,7 @@ library Utils {
     ) public pure returns (bytes32) {
         // Split into two encodes concatenated before hashing: every field is a static type, so
         // abi.encode(a..m, n..z) == bytes.concat(abi.encode(a..m), abi.encode(n..z)) byte-for-byte
-        // (no dynamic heads/offsets) — a single 21-argument encode exceeds the via-IR stack.
+        // (no dynamic heads/offsets) — a single 22-argument encode exceeds the via-IR stack.
         bytes memory head = abi.encode(
             creator,
             params.referenceRateOracle,
@@ -434,6 +438,7 @@ library Utils {
             params.lpWhitelistEnabled,
             params.minCollateral,
             params.rateConvention,
+            params.earlyExitGainCapped,
             timestamp,
             nonce
         );
@@ -446,12 +451,14 @@ library Utils {
      * @param allMarketIds Storage array to track all created market IDs
      * @param market The market storage pointer to initialize
      * @param params The market creation parameters
+     * @param earlyExitGainCapped SwapCore.earlyExitGainCapped, written only when the cap is on
      */
     function initializeMarket(
         bytes32 marketId,
         bytes32[] storage allMarketIds,
         Types.Market storage market,
-        Types.CreateMarketParams memory params
+        Types.CreateMarketParams memory params,
+        mapping(bytes32 => bool) storage earlyExitGainCapped
     ) public {
         // Market parameters
         market.baseSwapRateOracle = params.baseSwapRateOracle;
@@ -493,6 +500,12 @@ library Utils {
 
         // Initialize per-market LP whitelist setting (immutable after creation)
         market.lpWhitelistEnabled = params.lpWhitelistEnabled;
+
+        // Early-exit payout cap (immutable after creation). false is the storage default.
+        if (params.earlyExitGainCapped) {
+            earlyExitGainCapped[marketId] = true;
+            emit EarlyExitGainCapped(marketId);
+        }
 
         // Minimum collateral required from both buyer and LP per swap (in swap token decimals)
         market.minCollateral = params.minCollateral;
@@ -551,13 +564,19 @@ library Utils {
     ///
     ///      Past the grace window the caller SKIPS that uncapped attempt (a gas-burning
     ///      oracle dependency could otherwise eat all but 1/64 of the transaction's gas
-    ///      and make the E451 gate below unpassable at any gas limit), so the
-    ///      fixed-budget adjudication retry here is the first oracle attempt then.
+    ///      and make the E451 gate below unpassable at any gas limit). Instead the update
+    ///      is attempted here with a guaranteed gas budget (E451 if the caller cannot fund
+    ///      it) whenever no dedup-stable snapshot at or after maturity exists — the same
+    ///      condition under which the in-grace update can still move the expiry bracket,
+    ///      and under which the expired-swap views price a virtual update. That includes a
+    ///      post-maturity snapshot still inside its MIN_SNAPSHOT_GAP window: skipping the
+    ///      update there would let the realized index depend on whether someone called
+    ///      `updateMarketRateIndex` (which overwrites that snapshot) before settling. If the
+    ///      update fails over such a snapshot, settlement resolves on it as stored.
     ///
-    ///      After the grace elapses the failure is ADJUDICATED before any fallback: the
-    ///      update is retried once more with a guaranteed gas budget (E451 if the caller
-    ///      cannot fund it — so gas starvation of the caller's best-effort attempt can never
-    ///      force the fallback). If the retry succeeds, the real snapshot now brackets
+    ///      With no post-maturity snapshot at all, that update ADJUDICATES the failure
+    ///      before any fallback (gas starvation of the caller's best-effort attempt can
+    ///      never force the fallback). If it succeeds, the real snapshot now brackets
     ///      maturity and settlement resolves on real data with no fallback effects. Only
     ///      when the update fails DESPITE the guaranteed budget — a genuinely dead, invalid,
     ///      or garbage-value oracle — does settlement proceed at a wide-slope extrapolation
@@ -578,7 +597,8 @@ library Utils {
     /// @param marketId Market id (for the adjudication retry and event attribution)
     /// @param actualExpiry The swap's maturity timestamp (entryTimestamp + swapTerm)
     /// @param swapId Swap being settled (for event attribution)
-    /// @param admin Admin contract (read only on the no-snapshot branch)
+    /// @param inGrace Whether settlement is inside `actualExpiry + admin.settlementGracePeriodSec()`,
+    ///        as decided by the caller for its own best-effort update
     /// @return expiryIndex The index to settle the floating leg against
     function resolveExpiryIndex(
         RateIndexLib.RateIndex storage rateIndex,
@@ -586,15 +606,15 @@ library Utils {
         bytes32 marketId,
         uint256 actualExpiry,
         bytes32 swapId,
-        Admin admin
+        bool inGrace
     ) public returns (uint256 expiryIndex) {
         Types.Market storage market = markets[marketId];
         address refOracle = market.referenceRateOracle;
         uint256 lastUpdate = RateIndexLib.getLastUpdate(rateIndex, refOracle);
-        if (lastUpdate < actualExpiry) {
-            if (block.timestamp < actualExpiry + admin.settlementGracePeriodSec()) revert Errors.E450();
-
-            // Adjudicate: retry the real index update with a guaranteed gas budget.
+        if (inGrace) {
+            if (lastUpdate < actualExpiry) revert Errors.E450();
+        } else if (!RateIndexLib.hasSnapshotAtOrAfter(rateIndex, refOracle, actualExpiry)) {
+            // Update with a guaranteed gas budget.
             // (Utils runs via DELEGATECALL, so address(this) is SwapCore; the raw call
             // avoids a circular Utils -> SwapCore import. updateMarketRateIndex is
             // deliberately self-callable — see the caller's try/catch self-call.)
@@ -603,7 +623,8 @@ library Utils {
                 // 0xb28b598a == bytes4(keccak256("updateMarketRateIndex(bytes32)"))
                 abi.encodeWithSelector(0xb28b598a, marketId)
             );
-            if (!updated) {
+            // A failed update over an existing post-maturity snapshot settles on it as stored.
+            if (!updated && lastUpdate < actualExpiry) {
                 // Extrapolate with the slope anchored FALLBACK_SLOPE_WINDOW behind the
                 // final snapshot (at the interpolated index there, through the cached
                 // current index — equal to the final snapshot's value), pricing the
@@ -642,9 +663,9 @@ library Utils {
                 emit ExpiryIndexExtrapolated(swapId, refOracle, actualExpiry, lastUpdate, expiryIndex);
                 return expiryIndex;
             }
-            // Oracle was readable after all (the earlier attempt failed transiently or
-            // was starved): a real snapshot now exists at block.timestamp >= maturity,
-            // so fall through and resolve on real data — no extrapolation, no termination.
+            // Either the update landed (a real snapshot now exists at block.timestamp >=
+            // maturity) or it failed over an existing post-maturity snapshot: resolve on
+            // real data — no extrapolation, no termination.
         }
         expiryIndex = RateIndexLib.getIndexAt(rateIndex, refOracle, actualExpiry);
     }
@@ -668,6 +689,7 @@ library Utils {
      *        (getBucketId takes it but ignores it — see rateBandIndex.)
      * @param vesting The market's vesting reserve, credited with a POSITIVE early-exit settlement
      *        jump, clamped at the pool's un-withheld collateral
+     * @param earlyExitGainCapped SwapCore.earlyExitGainCapped; read on a buyer-owed early exit only
      * @return amountSettled The amount settled
      * @return buyerCollateralReleased The buyer collateral released
      * @return lpCollateralReleased Gross locked LP backing cleared (equals the pool.lockedCollateral
@@ -691,7 +713,9 @@ library Utils {
         bytes32 swapId,
         mapping(bytes32 => uint256) storage escrowedCollateral,
         Types.RateConvention convention,
-        Types.VestingReserve storage vesting
+        Types.VestingReserve storage vesting,
+        mapping(bytes32 => bool) storage earlyExitGainCapped,
+        bool marketHasExpiredUnsettled
     )
         public
         returns (
@@ -747,7 +771,8 @@ library Utils {
                 floatingPaymentRate,
                 projectedRate,
                 effectiveIndex,
-                convention
+                convention,
+                earlyExitGainCapped
             );
 
             // For record keeping, value the accrued legs on the same compounded-aware curve the
@@ -826,9 +851,9 @@ library Utils {
             // calculateEarlyExitSettlement computed the fee on the pre-cap obligation and subtracted it
             // from netObligation, so the pre-fee obligation is `netObligation + earlyExitFee`. When the
             // payout is capped at the LP backing the cap erases part/all of that fee; emit what the pool
-            // actually retained, not the nominal fee. At a 100% fee the whole payout is netted
-            // (netObligation == 0) and the emitted fee is the retained payout itself, backing-capped.
-            // No-op for normal expiry (earlyExitFee == 0).
+            // actually retained, not the nominal fee. On an earlyExitGainCapped market the whole payout
+            // is netted (netObligation == 0, see calculateEarlyExitSettlement) and the emitted fee is
+            // the retained payout itself, backing-capped. No-op for normal expiry (earlyExitFee == 0).
             uint256 grossObligation = netObligation + earlyExitFee;
             uint256 grossPay = availableBacking >= grossObligation ? grossObligation : availableBacking;
             earlyExitFee = grossPay - settlementAmount;
@@ -888,11 +913,12 @@ library Utils {
                     realizedNavChange: SwapFormulas.safeCast(poolValueIncrease) - SwapFormulas.safeCast(poolValueDecrease),
                     originalBuyerCollateral: originalBuyerCollateral,
                     originalPoolBacking: originalPoolBacking,
-                    bucketId: getBucketId(swap.entryTimestamp, lpRateOf(market.rateType, swap), market.bucketInterval, market.numBuckets, convention),
+                    bucketId: storedSwapBucketId(swap, market, convention),
                     compoundAccrued: compoundedAccrualBasis(convention, market.rateType),
                     // Early exit sources projectedRate from getBaseRateOracle, which REVERTS on a stale
                     // base quote (the whole exit reverts), so reaching here guarantees a live quote.
-                    baseQuoteLive: true
+                    baseQuoteLive: true,
+                    marketHasExpiredUnsettled: marketHasExpiredUnsettled
                 }),
                 false
             );
@@ -909,15 +935,19 @@ library Utils {
     }
 
     /**
-     * @notice Calculates settlement amount for early exit based on full contract termination value
+     * @notice Calculates settlement amount for early exit based on full contract termination value.
+     *         On an earlyExitGainCapped market the buyer's payout is capped at their collateral +
+     *         bounty: a buyer-favorable net is retained by the pool in full, so only losses settle.
      * @param market The market storage reference
      * @param swap The swap position storage reference
      * @param swapDuration Duration that has elapsed
      * @param currentFloatingRate Current derived floating rate
      * @param projectedRate The projected rate to use for remaining payments (prevents manipulation)
+     * @param earlyExitGainCapped SwapCore.earlyExitGainCapped; read only when the buyer is owed
      * @return netObligation The net settlement amount
      * @return buyerOwes Whether the buyer owes the net amount
-     * @return earlyExitFee The nominal early exit fee, before the backing cap is applied in settleSwap
+     * @return earlyExitFee The nominal early exit fee, or on a capped market with the buyer owed, the
+     *         whole retained net. Both before the collateral/backing caps settleSwap applies
      */
     function calculateEarlyExitSettlement(
         Types.Market storage market,
@@ -926,7 +956,8 @@ library Utils {
         int256 currentFloatingRate,
         int256 projectedRate,
         uint256 currentIndex,
-        Types.RateConvention convention
+        Types.RateConvention convention,
+        mapping(bytes32 => bool) storage earlyExitGainCapped
     ) internal view returns (uint256 netObligation, bool buyerOwes, uint256 earlyExitFee) {
         // Calculate accrued payments to date using wrapper (payments can be negative)
         (int256 accruedFixedPayment, int256 accruedFloatingPayment) = _calculatePayments(
@@ -1017,36 +1048,29 @@ library Utils {
             buyerOwes = !buyerOwes;
         }
 
-        // Calculate fees that buyer must pay regardless of direction.
-        // mulDiv: the payment legs are themselves mulDiv'd, so netObligation can approach
-        // abs(int256) under extreme-but-valid rates/notional/tenor and a plain product with the
-        // fee rate can exceed uint256 — reverting here would brick early exit AND every adapter
-        // NAV read that routes through getBuyerCloseoutValue, even though the final payout is
-        // capped at collateral/backing. earlyExitFee <= WAD (E717) bounds the result at
-        // netObligation, keeping the downstream sums in range.
-        earlyExitFee = Math.mulDiv(netObligation, market.earlyExitFee, WAD);
-        // NOTE: swapFee is commented out because utilFee and riskPremium are already included
-        // in the projected payment calculations via _calculatePayments. Adding swapFee here
-        // would double-count the utilFee for the remaining time period.
-        // uint256 feeRate = swap.utilFee;
-        // uint256 swapFee = (netObligation * feeRate * timeRemaining) / (WAD * SECONDS_IN_YEAR);
-        uint256 totalFees = earlyExitFee;
-
-        // Apply fees in the correct direction
-        if (buyerOwes) {
-            // Buyer owes money: add fees to what they owe
-            netObligation += totalFees;
+        if (!buyerOwes && earlyExitGainCapped[swap.marketId]) {
+            // Capped market, buyer owed: the payout is capped at the buyer's own collateral + bounty.
+            // The pool retains the whole net and reports it as earlyExitFee (settleSwap backing-caps
+            // it). Stays pool-pays with a zero obligation; flipping to buyer-owes would hide the
+            // retained amount from the event.
+            earlyExitFee = netObligation;
+            netObligation = 0;
         } else {
-            // Buyer is owed money: subtract fees from what they receive.
-            // totalFees <= netObligation always (proportional fee, rate <= WAD, floored), so a
-            // 100% fee zeroes the obligation but stays pool-pays, where settleSwap reports the
-            // fee retained by netting; flipping to buyer-owes would hide it from the event.
-            if (totalFees > netObligation) {
-                // Unreachable under the proportional fee; defense-in-depth.
-                netObligation = totalFees - netObligation;
-                buyerOwes = true;
+            // The fee is added to what the buyer owes, or taken from what they are owed. utilFee and
+            // riskPremium are already in the remaining legs via _calculatePayments, so no swap fee.
+            // mulDiv: the payment legs are themselves mulDiv'd, so netObligation can approach
+            // abs(int256) under extreme-but-valid rates/notional/tenor and a plain product with the
+            // fee rate can exceed uint256 — reverting here would brick early exit AND every adapter
+            // NAV read that routes through getBuyerCloseoutValue, even though the final payout is
+            // capped at collateral/backing. earlyExitFee <= WAD (E717) bounds the result at
+            // netObligation, keeping the downstream sums in range.
+            earlyExitFee = Math.mulDiv(netObligation, market.earlyExitFee, WAD);
+            if (buyerOwes) {
+                netObligation += earlyExitFee;
             } else {
-                netObligation -= totalFees;
+                // earlyExitFee <= netObligation (rate <= WAD, floored), so a 100% fee zeroes the
+                // obligation but stays pool-pays, where settleSwap reports the fee retained by netting.
+                netObligation -= earlyExitFee;
             }
         }
     }
@@ -1287,11 +1311,17 @@ library Utils {
         uint256 expiryIndex
     );
     event MarketAdminChange(bytes32 indexed marketId, string controlType, bool isPaused);
+    event EarlyExitGainCapped(bytes32 indexed marketId);
     // EarlyExitValueVested / LiquidationValueVested are declared and emitted in PoolInternalsLib now.
 
     /**
      * @notice Attempts to transfer tokens to a buyer, escrowing for later claim if the transfer
      *         fails for any reason (e.g. recipient blacklisted, token paused).
+     * @dev Precondition: `token.transfer` does not hand control to the recipient. Gas is forwarded
+     *      uncapped and the full returndata is materialized before the escrow write, so a recipient
+     *      that runs code inside `transfer()` can revert with a payload too large for this frame to
+     *      copy — reverting settlement instead of escrowing. Callback-capable (ERC777-class) swap
+     *      tokens are unsupported for that reason; see SCOPE_ASSUMPTIONS.md §ERC20 Swap Tokens.
      * @param token The ERC20 token to transfer
      * @param recipient The intended recipient (swap.userAddress)
      * @param amount The amount to transfer
@@ -1367,8 +1397,9 @@ library Utils {
     ///      false rather than valuing the jump off `fallbackRate`; see PoolInternalsLib.vestSettlementJump.
     ///      getRateByTenor and decimals() are SEPARATE external calls, and a try's success block is NOT
     ///      itself protected (a revert there propagates) — so decimals() gets its own guard rather than
-    ///      riding the getRateByTenor success path. Normalization trusts the creation-validated,
-    ///      decimals-capped oracle exactly as the settlement path's getBaseRateOracle does. Callers pass
+    ///      riding the getRateByTenor success path. Normalization self-guards: market creation never probes
+    ///      the base slot's decimals, so tryNormalizeRateInBounds' own cap is the only one on this path —
+    ///      unlike getBaseRateOracle and getBaseRateOracleBatch, which normalize unbounded. Callers pass
     ///      `swap.baseRate` as `fallbackRate`, which E512 guarantees non-negative on Cumulative markets.
     /// @return rate The live WAD quote when `isLive`, else `fallbackRate` (an untrusted placeholder).
     /// @return isLive True only when a fresh, in-bounds, convention-valid base quote was read.
@@ -1600,7 +1631,8 @@ library Utils {
         uint256 oracleIndex,
         mapping(bytes32 => uint256) storage escrowedCollateral,
         Types.RateConvention convention,
-        Types.VestingReserve storage vesting
+        Types.VestingReserve storage vesting,
+        bool marketHasExpiredUnsettled
     )
         public
         returns (
@@ -1721,10 +1753,9 @@ library Utils {
         // getPoolSharePrice projects — so the withheld amount tracks the share-price discontinuity even
         // when the base rate has moved since entry (the exact case that reverses the remaining leg and
         // opens the gap). The read is best-effort: a stale/broken base oracle can never brick a
-        // permissionless liquidation. But the entry-rate fallback is NOT a conservative mark, so when the
-        // quote is not live (`baseQuoteLive == false`) the vesting hook ignores `projectedRate` entirely
-        // and fails closed on gain recognition using a conservative oracle-free reserve bound instead of
-        // valuing the jump off the stale rate (see PoolInternalsLib.vestSettlementJump).
+        // permissionless liquidation. The entry-rate fallback is NOT a conservative mark, so when the
+        // quote is not live (`baseQuoteLive == false`) the vesting hook ignores `projectedRate` and marks
+        // the swap at the lowest fair mark its side can reach (see PoolInternalsLib.vestSettlementJump).
         // effectiveIndex is the just-refreshed reference index (liquidation only fires on an active swap,
         // so remaining > 0).
         (int256 projectedBaseRate, bool baseQuoteLive) = tryBaseRateOracle(
@@ -1741,11 +1772,10 @@ library Utils {
                 realizedNavChange: realizedNavChange,
                 originalBuyerCollateral: originalBuyerCollateral,
                 originalPoolBacking: originalPoolBacking,
-                bucketId: getBucketId(
-                    swap.entryTimestamp, lpRateOf(market.rateType, swap), market.bucketInterval, market.numBuckets, convention
-                ),
+                bucketId: storedSwapBucketId(swap, market, convention),
                 compoundAccrued: compoundedAccrualBasis(convention, market.rateType),
-                baseQuoteLive: baseQuoteLive
+                baseQuoteLive: baseQuoteLive,
+                marketHasExpiredUnsettled: marketHasExpiredUnsettled
             }),
             true
         );
@@ -1863,6 +1893,18 @@ library Utils {
     ///         weighted moments and re-applied at valuation, so they never widen the directional box.
     function lpRateOf(Types.RateType, Types.SwapPosition memory swap) internal pure returns (int256) {
         return swap.baseRate;
+    }
+
+    /// @notice getBucketId for a position still held in storage. Shared by the settlement and
+    ///         liquidation vestSettlementJump ctx builds: lpRateOf takes the position by memory, so
+    ///         each inlined copy of this expression emits its own SwapPosition storage-to-memory copy.
+    function storedSwapBucketId(
+        Types.SwapPosition storage swap,
+        Types.Market storage market,
+        Types.RateConvention convention
+    ) internal view returns (uint256) {
+        return
+            getBucketId(swap.entryTimestamp, lpRateOf(market.rateType, swap), market.bucketInterval, market.numBuckets, convention);
     }
 
     /// @notice Sets or clears a sub-bucket's bit in the occupancy bitmap (see OCCUPANCY_KEY_BASE).
@@ -2542,8 +2584,10 @@ library Utils {
     ) public view returns (uint256) {
         Types.RateConvention convention = RateIndexLib.getConvention(rateIndex, oracle);
         if (convention == Types.RateConvention.Cumulative) {
-            (uint256 ci, bool isValid) = ICumulativeRateOracle(oracle).getCumulativeIndex();
-            if (!isValid || ci == 0) revert Errors.E606();
+            // Shared read: validates AND bounds, so this view cannot return an index the
+            // state-changing path would refuse — which would let getSwapNetAmount's live-swap
+            // branch (and the adapter NAV it feeds) value a position off an out-of-range index.
+            uint256 ci = RateIndexLib.readCumulativeIndex(oracle);
             // Mirror the monotonic-non-decreasing clamp that RateIndexLib.update
             // applies on the settlement path. Without this, a Cumulative oracle
             // reporting below the last recorded index would let view consumers
@@ -2623,7 +2667,9 @@ library Utils {
     /// @dev Thin shim so SwapCore reaches the (internal) `OraclePokeLib` via the
     ///      already-deployed `Utils` library without introducing a new linked
     ///      library. All real logic lives in `OraclePokeLib`. `minSpacingSec` is
-    ///      the protocol-level per-oracle rate limit (read live from Admin).
+    ///      the protocol-level per-oracle rate limit (read live from Admin); on top of
+    ///      it, `OraclePokeLib.ringDue` skips any oracle whose shared base-rate ring is
+    ///      not yet due, so no `TooEarly` revert is ever paid for.
     function pokeMarketOracles(
         RateIndexLib.RateIndex storage rateIndex,
         address ref,
@@ -2633,20 +2679,4 @@ library Utils {
     ) public {
         OraclePokeLib.pokeMarketOracles(rateIndex, ref, base, risk, minSpacingSec);
     }
-
-    /// @notice DELEGATECALL entry point that bundles registration + poke for all
-    ///         three oracle slots into a single delegatecall stub. Used at market
-    ///         creation so the rate index's initial snapshot reads the post-poke
-    ///         oracle value.
-    function initMarketPokeable(
-        RateIndexLib.RateIndex storage rateIndex,
-        address ref,
-        address base,
-        address risk,
-        uint32 minSpacingSec
-    ) public {
-        OraclePokeLib.registerMarketPokeable(rateIndex, ref, base, risk);
-        OraclePokeLib.pokeMarketOracles(rateIndex, ref, base, risk, minSpacingSec);
-    }
-
 }

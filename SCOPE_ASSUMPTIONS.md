@@ -1,7 +1,7 @@
 # Kairos Protocol: Scope Assumptions for Security Audit
 
 **Version**: 1.0
-**Last Updated**: 2026-02-04
+**Last Updated**: 2026-10-05
 **Protocol**: Kairos Interest Rate Swap AMM
 
 ---
@@ -91,16 +91,41 @@ Kairos trusts three oracle types to provide accurate rate data:
    - **Staleness protection**: If `isValid = false`, transaction reverts
    - **What crosses this boundary**: Floating rate values (signed int256) used to calculate floating payments
    - **Rate range**: Can be negative; protocol supports negative rates across all calculations
+   - **Index scale (Cumulative convention)**: The live index must stay at or below `32 × RAY` (3.2e28). This assumption is **not enforced on-chain**.
+     - *Why*: buckets value the floating leg from a harmonic mean of entry indices that is rebuilt from per-swap floored terms `floor(notional × RAY / entryIndex)`. That rebuild overstates the mean entry index, misvaluing a bucket by up to `memberCount × index / RAY` token atoms. The amount grows linearly with the absolute index level. `nettingMargin` absorbs it with a flat 64-atom-per-member floor. At the 32 × RAY limit the rebuild uses at most half that floor, leaving the rest for the rounding the floor was sized for.
+     - *Failure mode above the limit*: the error moves LP share pricing in the direction of the market. On a BUY_FIXED market it overstates the burn bound, so an exiting LP takes value from the LPs who remain. On a BUY_FLOATING market it understates the mint bound, so a depositor dilutes existing LPs. In a demonstration at about 5 × 10⁶ RAY, 32 swaps of 1,000,000 six-decimal tokens moved about 80 tokens between two LPs. The effect is small relative to pool value but extractable.
+     - *Supported sources*: Aave V3 liquidity and variable-borrow indexes (RAY-native, ≈1.0–1.3 × RAY), Compound V3 base indexes (1e15 scale, multiplied to RAY by the adapter, ≈1 × RAY), and Morpho Blue share ratios (assets per share × 1e27, starting near 1e21) are all well inside the limit. An index that starts near RAY needs decades of compounding at typical rates to reach it.
+     - *Operational control*: onboarding a new Cumulative reference source, or replacing one, requires confirming that its current level and its realistic growth over the market's lifetime stay within the limit (launch checklist item 4 in `docs/launch-checklist-and-audit-scope.md`). Market creation is permissionless, so LPs should check this for any market created outside the protocol's deploy tooling. Regression coverage: `test-foundry/CumulativeIndexScaleEnvelope.t.sol`.
+   - **Source accrual frequency (Cumulative convention)**: the underlying lending market is assumed to accrue interest frequently relative to the remaining term of open swaps. This assumption is **not enforced on-chain**.
+     - *Why*: an early exit or closeout projects the remaining floating leg of a Cumulative BUY_FLOATING swap as `notional × (exp(r × T) − 1)`, where `r` is the raw base quote and `T` the remaining term (`SwapFormulas.cumulativeRemainingCorrection`). That matches the source only if it compounds continuously. A source that credits suppliers a share `k < 1` of compounded borrow interest (a Morpho Blue supply index, `k` = utilization × (1 − fee)) grows by `k × (exp(r × T / k) − 1)` over a single accrual, which is more.
+     - *Failure mode*: with sparse accrual the projection understates what the buyer owes, so an early exit collects less than holding to maturity would realize, and `getBuyerCloseoutValue` / `getBuyerSettlementValue` (buyer-adapter NAV) overstate the position by the same gap. The direction always favors the buyer.
+     - *Magnitude*: to first order the gap is `exp(r × T) × (1 − k)/(2k) × r² × T × Δt` of notional, where `Δt` is the interval between source accruals (all in years). It vanishes as accrual becomes frequent: at 8% supply rate, `k` = 0.81 and a 90-day remainder it is about 0.5 USDC per 1M notional with daily accrual and about 50 per 1M with a single accrual over the whole remainder. A demonstration at a 200% borrow rate, the maximum Morpho fee and no accrual for 229 days moved roughly 30% of the position's LP backing.
+     - *Supported sources*: borrow indices (Aave V3, Compound V3 and Morpho Blue variable borrow, `k` = 1) are exact under any accrual pattern. Every market in `tasks/prodMarkets.config.ts` references a borrow index.
+     - *Why not fixed on-chain*: projecting the single-accrual bound would overcharge every exiting buyer whenever the source accrues normally, which is the expected case.
+     - *Operational control*: list a supply-side Cumulative market (Morpho Blue supply in particular) only on an underlying market that accrues frequently. Morpho Blue accrues on every supply, borrow, repay, withdraw and liquidation, so an active market meets this through normal use; where activity can lapse, a keeper calling the source's own accrual function (`Morpho.accrueInterest`) is the backstop. Poking the Kairos index adapter (`CumulativeIndexSupplyMorpho.poke`) checkpoints the Kairos index only and does not accrue the underlying market.
+
+   - **Update timing (SpotRate / SpotCompoundRate conventions)**: `RateIndexLib.update` applies the rate it reads to the whole interval since that oracle's previous index update, and `updateMarketRateIndex` is permissionless. Whoever updates the index around a change in the reference value therefore decides which value the open interval accrues at. This is **not prevented by SwapCore**; it is closed or bounded by how the reference is fed:
+     - *Chainlink references*: a round cannot be checkpointed in the transaction that writes it. The interval between the last index update and a new round accrues at the new round's value, so the error is the rate change over that gap and is bounded by keeper cadence.
+     - *Convention binding*: an oracle's rate convention is fixed by the first market created on it, and `createMarket` is permissionless. A reference wrapper that has been deployed but has no market yet can be bound to the other spot convention by anyone; the intended market then cannot be created on that wrapper and a new wrapper is needed. No funds are at risk. The reference wrapper and its first market are deployed back to back.
+     - *Stale reference*: once the stored value is older than the adapter's `maxAge`, no index update is possible until a new value arrives, and the interval since the last successful update accrues at that new value.
+   - **Unit (Chainlink references)** *(SOFR-stack `ChainlinkAdapter`; not in bounty scope)*: `ChainlinkAdapter` takes the feed's unit (`RateUnit.Fraction` or `.Percent`) as a constructor argument. Nothing on chain distinguishes a percent-quoted feed from a fraction-quoted one; a wrong unit is a 100x error. Market creation is permissionless, so LPs should check the adapter's `rateUnit()` against the feed.
 
 2. **Base Swap Rate Oracle** (IBaseRateOracle / IKairosRateOracle)
    - **Purpose**: Provides baseline swap pricing; may aggregate multiple sources (e.g., weighted average of Chainlink feeds)
    - **Trust assumption**: Returns market-appropriate base rate for swap pricing
    - **What crosses this boundary**: Base rate used for buyer/LP collateral calculations and swap rate determination
+   - **Spot-reference markets (quote gate)** *(`SpotTenorBaseRate` and the SOFR-stack `ChainlinkAdapter`; not in bounty scope)*: `oracles/adapters/SpotTenorBaseRate` quotes one spot adapter's current value for every tenor. That adapter is a **quote adapter**, a second instance on the reference feed, separate from the index adapter under `referenceRateOracle`. The index adapter accepts an old value so the index, liquidation and settlement keep working while the underlying market is closed; the quote adapter reads valid only while the value is fit to price new exposure (outside a daily closed window set by the UTC clock around the feed's publication time, and with the latest round older than a settle delay and younger than a max age).
+     - *Chainlink closed window*: the window is immutable, in UTC seconds of the day, and does not follow daylight saving. It **assumes the feed keeps publishing at the same local time** (SOFR: 08:00 New York, so 12:00 or 13:00 UTC; the window spans both). A change in the publication time is not detected on chain: the quote adapter must then be replaced and the base-rate wrapper repointed through its timelock, and until that completes only the settle delay and max age close the quote. A **same-day revision** of a fixing (the New York Fed can republish SOFR at about 14:30 New York; the feed's history to date has none) is published outside the window and is not covered by it; only the settle delay after the revised round applies.
+     - *What the gate blocks*: while the quote is invalid, everything SwapCore prices off the base rate reverts (`E611`): `buySwap`, `exitSwapEarly`, and `supplyCollateral`, `withdrawCollateral`, `getPoolSharePrice` and `getLpValue` on a pool with open swaps. Index updates, liquidation, settlement and an idle pool's LP flows do not read the base rate and are unaffected. LP valuation cannot be read on chain while the quote is closed, so an integration that needs a continuous on-chain NAV (a vault adapter) is not supported on such a market.
+     - *The gate is a deployment property, not an on-chain rule*: SwapCore accepts any base-rate oracle. A market whose `SpotTenorBaseRate` reads the index adapter has no gate. Market creation is permissionless, so LPs should check that `SpotTenorBaseRate.source()` is a distinct adapter on the reference's feed with a closed window and settle delay (`create-markets` refuses a row whose base rate reads the index adapter or another feed).
+     - *Residual*: the base rate is the last published value with no forward component. A change that is known earlier than the quote adapter's daily window closes (a scheduled policy change, for example) is not priced by the base rate. The risk premium, the buy-rate limit and leverage are the only protections against it.
+     - *Plausibility bounds*: `ChainlinkAdapter` takes an immutable `maxRateWad`; a value above it reads invalid (it is not clamped), which also stops index accrual until the feed returns below it.
 
 3. **Risk Premium Oracle** (IKairosRateOracle, optional)
    - **Purpose**: Provides additional rate premium buyers must pay
    - **Trust assumption**: If set, premium is added to buyer costs (collateral + swap rate)
    - **What crosses this boundary**: Risk premium (additive to swap rate)
+   - **Side wiring is not enforced**: `createMarket` probes each premium slot with `getRate()` only, so it cannot tell which side of a two-sided feed a slot reads. The BUY_FIXED market must read the upper premium (`UpgradableSidedPremiumOracle` with `isUpperSide = true`) and the BUY_FLOATING market the lower one. A swapped wiring stores the smaller premium on BUY_FIXED buys; the premium is the LP's loss cushion (it enters buyer collateral but not LP backing), so that lowers the pool-side liquidation trigger and can let a capacity-sized buyer liquidate the pool at rates a correctly wired market would survive. Market creation is permissionless, so LPs should check the wiring of any market they supply; the only on-chain trace is the wrapper address.
 
 **Oracle failure modes**:
 - If oracle returns `isValid = false`, transaction reverts (no default/fallback rate)
@@ -114,6 +139,11 @@ Kairos trusts three oracle types to provide accurate rate data:
 - **Not trusted for**: Reentrancy (SwapCore uses `nonReentrant` modifier on state-changing functions)
 - **No rebasing tokens**: Protocol assumes token balances are static (no positive/negative rebasing)
 - **No fee-on-transfer tokens**: Protocol assumes `transferFrom(amount)` results in exactly `amount` received
+- **No transfer-callback tokens (ERC777-class)**: `transfer()` must not hand control to the sender or the recipient
+  - **Why**: `Utils._transferOrEscrow` forwards uncapped gas to `transfer()` and materializes the token's full `returndata` before it can persist the escrow fallback. A payout recipient that can run code inside `transfer()` may bubble an adaptively-sized revert payload (a "return bomb") whose `returndatacopy` exhausts the settlement frame — the payload is sized from the gas it is handed, so no transaction gas limit escapes it.
+  - **Consequence**: `makePayment` reverts instead of escrowing. The swap never settles, holds the expiry-queue head, and freezes `supplyCollateral` / `withdrawCollateral` for that market permanently (`E415`). `liquidateSwap` and `exitSwapEarly` are blocked the same way whenever a buyer payout is due. The settlement-grace oracle fallback does not help — the reference oracle is healthy; the payout transfer is the blocker.
+  - **Scope**: a per-market property. Market creation is permissionless, so an LP must check `swapToken` before supplying; markets on tokens with no transfer hooks are unaffected.
+  - **If this assumption is ever relaxed**, the transfer must move to a gas-capped assembly call with a zero-length output buffer and a bounded `returndatacopy`, with gas reserved for the escrow write — the pattern `OraclePokeLib` already uses for `poke()` and the ERC-165 probe.
 
 #### **Market Creation Fee Token (Trusted)**
 
@@ -237,6 +267,10 @@ Can perform:
 - A market creation fee may be charged (set by Admin owner, paid in ERC20 or ETH)
 - All market parameters are validated via `validateMarketParams()` at creation
 - Creates a paired BUY_FIXED and BUY_FLOATING market with shared parameters
+- **The first market on a reference oracle permanently binds its rate convention.** Later markets on that address must pass the same convention or revert E607.
+  - A healthy spot oracle passes the same probe under `SpotRate` and `SpotCompoundRate`, so anyone paying the creation fee can front-run a pending creation on an unbound spot adapter with the opposite convention. No funds are at risk, and bound oracles are unaffected.
+  - Cumulative adapters cannot be pinned this way: they expose no `getRate()`.
+  - **Deployers:** use a fresh adapter address per intended convention. Before creating, check `SwapCore.getOracleIndexData(oracle)`: `lastUpdate == 0` means unbound. If the adapter was pinned to the wrong convention, redeploy it.
 
 #### **Protocol Multisig** (Fee Recipient)
 
@@ -362,6 +396,8 @@ Determinism depends on:
 | **liquidationThreshold** | 0 < x ≤ 100% | Validation in `validateMarketParams()` | No (immutable) |
 | **liquidationIncentive** | < 100% (1e18) | Validation in `validateMarketParams()` | No (immutable) |
 | **numBuckets** | 1–365 | Validation in `validateMarketParams()` | No (immutable) |
+
+**Not enforced — very short terms with high leverage.** A bucket's average entry time is floored to the second, so its fair mark can run up to one second of projected floating payment short. The `NETTED_FAIR` netting margin covers that within supported parameters; it can stop covering it once the projected rate climbs to roughly 3× the cohort's entry rate on a market with a very short term, high leverage and notional far above pool backing, letting a withdrawal take slightly more than its exact share. Curators should avoid that combination (`SwapFormulas.nettingMargin`, entry-time truncation).
 
 ### Unbounded Resources (Intentional)
 
@@ -511,6 +547,70 @@ The following have **no explicit caps**:
 - Users could wait for favorable oracle rates before entering
 - Mitigation: Market is two-sided (paired markets with opposite exposures)
 
+### Forced-Exit Vesting Reserve (Known, Accepted)
+
+**Behavior**: an early exit or buyer-side liquidation withholds the NAV it crystallizes in `vestingReserve[marketId]` and drips it back over at most `MAX_VEST_DRIP` (30 days). `PoolInternalsLib.vestSettlementJump` sizes the jump as `realized − min(ΔA, ΔF)`, the min of the swap's own accrued and fair marginal marks taken after differencing, while the burn basis is the pool-wide `min(Σaccrued, Σfair)`.
+
+**Consequence**:
+- The reserve is never smaller than the exact pool-wide windfall, so no forced exit or permissionless liquidation can step the transactable NAV up.
+- It can be larger, by `min(|ΔA − ΔF|, |pool accrued − fair gap|)`, when the swap's marginal gap and the rest of the pool's gap have opposite signs. The excess is backed (clamped to free collateral) and returns to the remaining LPs within the drip window.
+- Direct LP deposits mint without the reserve deduction and cannot capture the drip. A Morpho VaultV2 deposit made while the reserve drains can, because `KairosMarketAdapter.realAssets()` reports NAV net of the reserve; this dilutes incumbent vault depositors, not the pool.
+
+**Why accepted**: a per-bucket `min(with) − min(without)` under-withholds whenever other buckets bind the pool to the other leg, reopening the NAV step a liquidation could trigger. The exact fix needs both legs summed over the whole book inside the liquidation or early-exit transaction, which adds an O(occupied buckets) valuation pass to a path that must stay liveness-safe. The over-withhold is the conservative error. Curator-side mitigation: `docs/vault-adapter-integration.md` → Known limits.
+
+**Not in scope as a finding**: reports that the reserve exceeds the exact windfall, or that VaultV2 deposits during the drip receive part of it, describe this accepted behavior.
+
+### Open-Band Rate Dispersion on the Accrued Mark (Known, Accepted)
+
+**Behavior**: on Cumulative BUY_FIXED markets the netted accrued bucket mark compounds the fixed leg once at the bucket's mean rate and entry time, then adds `SwapFormulas._fixedLegConvexityCorrection`, a second-order expansion in Var(rate), Cov(rate, entry time) and Var(entry time). The expansion has no remainder bound. Interior rate bands 1–7 keep the spread narrow enough for it; open band 8 (`Utils.rateBandIndex`, rates above 28%) has no upper edge, so one bucket can hold, for example, a 30% swap and a several-hundred-percent swap, where the correction can exceed the members' total accrual and under-mark the bucket.
+
+**Consequence**:
+- LP mint and burn prices are unaffected: `BucketBoundsLib.poolBounds` brackets band 8 instead of using the netted mark.
+- The forced-exit vesting reserve is affected: `PoolInternalsLib._markActiveBucket` uses the netted mark, so an early exit or buyer-side liquidation from a dispersed band-8 bucket books a reserve larger than the real NAV change. A direct LP who withdraws before it drips back (up to 30 days) burns at the reduced price, and the difference passes to the LPs who stay. LPs who hold through the drip are made whole. Without such an exit there is no reserve and direct LPs are unaffected.
+- `KairosMarketAdapter.realAssets()` is affected without any exit: it reads the Conservative virtual share price, which uses the netted mark, so vault NAV is understated while the dispersed bucket exists and a vault deposit made then dilutes incumbent depositors.
+- Modelled error (90-day term valued at day 60, a 30% swap plus a later higher-rate swap, as a share of locked LP backing at 1x leverage; grows with leverage): about 26 bp with the second swap at up to 200%, 1.1% at 400%, 3.9% at 800%. At rates around 10,000% the mark reaches the backing floor.
+
+**Why accepted**: reaching the affected range needs a base quote of several hundred percent within one bucket window. Index-backed base oracles damp spikes through a TWAR window and a blend toward the target rate, so the source's own rate must sit there for weeks (Morpho Blue's AdaptiveCurve IRM tops out at 4× its 200% rate-at-target ceiling). The available fixes each move error to another path: bounding the correction from above does not stop an under-mark, and dropping it on band 8 restores the uncorrected Jensen gap, which over-marks the same consumers in the burn direction. A remainder-bounded correction over the bucket's rate box is the open upgrade.
+
+**Operational control (required)**:
+- Alert when the base quote of any Cumulative BUY_FIXED market with early exit enabled exceeds 200%, the top of the measured low-impact range.
+- On an alert, the market owner tightens `setBuyRateLimit` toward zero, which takes effect immediately, to stop new entries forming a dispersed band-8 bucket. Open positions, early exits and LP operations continue; loosening again waits `BUY_RATE_LOOSEN_DELAY` (3 days).
+- No `KairosMarketAdapter` may allocate to a Cumulative BUY_FIXED market with early exit enabled until this behavior is fixed or re-reviewed for that vault.
+
+**Not in scope as a finding**: reports that a widely dispersed open-band bucket under-marks the vesting reserve or `KairosMarketAdapter` NAV describe this accepted behavior. See also `docs/launch-checklist-and-audit-scope.md` (accepted gap: rate dispersion on the accrued marks).
+
+### Burn-Side Liquidation Reward on Wide Open-Band Boxes (Known, Accepted)
+
+**Behavior**: the burn bracket sizes the pool-side liquidation reward as the bucket's whole notional at the box-max rate (`BucketBoundsLib.composeBounds`, `clampEnvelope`, and the mass-cap near-slice correction). When an open-band bucket (base rate ≤ 1.5% or > 28%) holds members whose base rates spread widely within one bucket window, the bracket can reach the liquidation trigger while every member is solvent and withhold more than the members' liquidations could pay, at most the bucket's backing.
+
+**Consequence**:
+- Exits pay the larger discount until the members spreading the box leave the bucket; for the vault adapter, that makes E422 more likely.
+- Mint prices are unaffected (the slice is burn-side only), and narrow bands 1–7 limit the excess to their width.
+
+**Why accepted**: a buyer's bucket rate is the oracle's base quote at entry, so the spread needs a real rate swing inside one bucket window; it cannot be placed at will. No live market occupies the open bands; check before listing one. The fix, capping the reward at the bucket's total backing × incentive, is the open upgrade.
+
+**Not in scope as a finding**: reports that a dispersed open-band bucket's burn bracket charges a liquidation reward above what its members' liquidations could pay describe this accepted behavior.
+
+### Mint Price Omits a Pending Liquidation Reward (Known, Accepted)
+
+**Behavior**: LP mints price at the accrued upper bound, which carries no pool-side liquidation-reward deduction (`VirtualShareLib` mint-price notes). The burn side's reward slice fires on a box-min trigger that any member could reach; carried into the mint, it would let deposits into multi-member buckets mint below true value.
+
+**Consequence**: a deposit made while a pool-side liquidation is executable but not yet executed pays for the reward that liquidation removes, losing about `D × R / (V + D)` to the incumbent LPs when it lands (deposit `D`, reward `R`, pool value `V`). The minted shares match the quote, so `minSharesOut` does not catch it. A `KairosMarketAdapter` allocate is affected the same way.
+
+**Why accepted**: the loss is bounded by the entrant's share of one pending reward, and it is avoidable: a wide gap between the two prices from `ISwapCore.getPoolMintAndBurnPrice` signals it, and calling `liquidateSwap` first (permissionless, the caller earns `R`) removes it.
+
+**Not in scope as a finding**: reports that a deposit ahead of an executable pool-side liquidation mints above the post-liquidation value describe this accepted behavior.
+
+### Aggregate Liquidation Trigger Rounding (Known, Accepted)
+
+**Behavior**: the burn bracket's reward cover (`BucketBoundsLib.composeBounds`, `clampEnvelope`) and the netting and mass-cap gates test the pool-side liquidation trigger on bucket aggregates, whose caps and rewards round separately from each member's (`Utils.isSwapLiquidatable`). The aggregate trigger can sit a few token atoms of obligation past a member's own, even in a homogeneous bucket.
+
+**Consequence**: a burn while a member's obligation is in that gap omits the whole reward slice, so an exiting LP can shift its share of an executable liquidation's reward onto the remaining LPs (about the exiting share fraction × the omitted reward), for example by withdrawing and then liquidating in one transaction.
+
+**Why accepted**: the gap is a few atoms of obligation, so it is rarely open and closes once the obligation moves on or the member is liquidated.
+
+**Not in scope as a finding**: reports that the burn price omits the reward cover while a member's obligation sits within rounding of its own liquidation trigger describe this accepted behavior.
+
 ---
 
 ## 9. Pause Mechanics
@@ -553,7 +653,7 @@ The following have **no explicit caps**:
 **KairosMarketAdapter** (LP adapter):
 - Allows Morpho Vault to supply collateral as LP
 - Vault calls `allocate(assets)` → adapter calls `supplyCollateral()`
-- Vault calls `deallocate(shares)` → adapter calls `withdrawCollateral()`
+- Vault calls `deallocate(assets)` / `forceDeallocate(assets)` → adapter calls `withdrawCollateralWithValuation()` (one book valuation; the forced path runs the E420–E422 guards)
 - Adapter reports `realAssets()` to Vault for TVL tracking
 
 **KairosBuyerAdapter** (Buyer adapter):
@@ -570,6 +670,18 @@ The following have **no explicit caps**:
 - Vault implementations are outside scope
 - Adapters defensively validate Vault calls (check sender == vault)
 - Adapters do not introduce reentrancy (inherit `nonReentrant` from base)
+
+### Buyer-Adapter NAV Steps at the Liquidation Threshold (Known, Accepted)
+
+**Behavior**: `VirtualShareLib.getBuyerSettlementValue` values a live buyer-owes position at collateral + prefunded liquidation bounty − obligation while the obligation is below the collateral, and at zero once it reaches it (`isSwapLiquidatable`). `KairosBuyerAdapter.realAssets()` sums these values, so the adapter's NAV drops by about the bounty (buyer collateral × `liquidationIncentive`) in the block a position crosses the threshold.
+
+**Consequence**: a vault holder who redeems from idle liquidity just before the threshold avoids their share of the drop, and the remaining depositors bear it. A liquidator who also holds vault shares gains nothing beyond the bounty any liquidator receives plus the share of the drop any early redeemer avoids. The drop per position is bounded by its bounty.
+
+**Why accepted**: the step is a real change in realizable value, not a mark error. Until the threshold the bounty is recoverable by the vault (at expiry, or by early exit where enabled); from that block anyone can liquidate and the bounty goes to the liquidator. Recognizing it gradually would under-mark a position that can still be realized in full, letting deposits mint below value, and would misprice positions whose obligation recedes before the threshold.
+
+**Curator-side mitigation**: monitor buyer positions approaching the threshold. On early-exit markets, exit them (`ACTION_EARLY_EXIT`) before they cross; on non-early-exit markets the step is part of the hold-to-maturity exposure the adapter's NAV warning describes, and the vault should not offer instant redemption against it.
+
+**Not in scope as a finding**: reports that buyer-adapter NAV steps down by the bounty at the liquidation threshold, or that a redemption just before it avoids the step, describe this accepted behavior.
 
 ---
 

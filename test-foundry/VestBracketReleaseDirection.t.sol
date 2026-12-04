@@ -55,6 +55,8 @@ contract VestBracketReleaseDirectionTest is BaseTest {
             address(refO), address(baseO), address(floatBaseO), address(token),
             LEV, TERM, 0, 0.9e18, 0, true, DEFAULT_EARLY_EXIT_FEE, 0, NB, BI,
             address(rpO), address(rpO), false, 1, Types.RateConvention.SpotRate,
+            0, // buyRateLimitWad
+            false, // capEarlyExitGain
             address(0), 0, type(uint256).max
         );
 

@@ -96,7 +96,7 @@ contract LpWithdrawTaxRegimesTest is BaseTest {
             address(refO), address(baseO), address(floatBaseO), address(token),
             lev, TERM, 0 /*zero util slope => swapRate==baseRate*/, 0.9e18, 0,
             true, DEFAULT_EARLY_EXIT_FEE, 0, NB, BI, address(rpO), address(rpO), false, 1,
-            Types.RateConvention.Cumulative, address(0), 0, type(uint256).max
+            Types.RateConvention.Cumulative, 0, false, address(0), 0, type(uint256).max
         );
         _supplyCollateral(lp1, mkt, 500_000e6);
         _supplyCollateral(lp2, mkt, 500_000e6);
@@ -120,6 +120,8 @@ contract LpWithdrawTaxRegimesTest is BaseTest {
             address(refO), address(baseO), address(floatBaseO), address(token),
             lev, TERM, 0, 0.9e18, 0, true, DEFAULT_EARLY_EXIT_FEE, 0, NB, BI,
             address(rpO), address(rpO), false, 1, Types.RateConvention.SpotRate,
+            0, // buyRateLimitWad
+            false, // capEarlyExitGain
             address(0), 0, type(uint256).max
         );
         _supplyCollateral(lp1, mkt, 300_000e6);
@@ -156,7 +158,7 @@ contract LpWithdrawTaxRegimesTest is BaseTest {
             address(refO), address(baseO), address(floatBaseO), address(token),
             lev, TERM, 0 /*zero util slope => swapRate==baseRate*/, 0.9e18, 0,
             true, DEFAULT_EARLY_EXIT_FEE, 0, NB, BI, address(rpO), address(rpO), false, 1,
-            conv, address(0), 0, type(uint256).max
+            conv, 0, false, address(0), 0, type(uint256).max
         );
         _supplyCollateral(lp1, mkt, 500_000e6);
         _supplyCollateral(lp2, mkt, 500_000e6);
@@ -254,7 +256,7 @@ contract LpWithdrawTaxRegimesTest is BaseTest {
         (mkt, ) = swapCore.createMarket(
             address(refO), address(baseO), address(floatBaseO), address(token),
             lev, TERM, 0, 0.9e18, 0, true, DEFAULT_EARLY_EXIT_FEE, 0, NB, BI,
-            address(rpO), address(rpO), false, 1, Types.RateConvention.Cumulative, address(0), 0, type(uint256).max
+            address(rpO), address(rpO), false, 1, Types.RateConvention.Cumulative, 0, false, address(0), 0, type(uint256).max
         );
         _supplyCollateral(lp1, mkt, 500_000e6);
         _supplyCollateral(lp2, mkt, 500_000e6);
@@ -305,7 +307,7 @@ contract LpWithdrawTaxRegimesTest is BaseTest {
         (mkt, ) = swapCore.createMarket(
             address(refO), address(baseO), address(floatBaseO), address(token),
             lev, TERM, 0, 0.9e18, 0, true, DEFAULT_EARLY_EXIT_FEE, 0, NB, BI,
-            address(rpO), address(rpO), false, 1, Types.RateConvention.Cumulative, address(0), 0, type(uint256).max
+            address(rpO), address(rpO), false, 1, Types.RateConvention.Cumulative, 0, false, address(0), 0, type(uint256).max
         );
         _supplyCollateral(lp1, mkt, 500_000e6);
         _supplyCollateral(lp2, mkt, 500_000e6);
@@ -354,7 +356,7 @@ contract LpWithdrawTaxRegimesTest is BaseTest {
         (mkt, ) = swapCore.createMarket(
             address(refO), address(baseO), address(floatBaseO), address(token),
             4e18, TERM, 0, 0.9e18, 0, true, DEFAULT_EARLY_EXIT_FEE, 0, NB, BI,
-            address(rpO), address(rpO), false, 1, Types.RateConvention.Cumulative, address(0), 0, type(uint256).max
+            address(rpO), address(rpO), false, 1, Types.RateConvention.Cumulative, 0, false, address(0), 0, type(uint256).max
         );
         _supplyCollateral(lp1, mkt, 500_000e6);
         _supplyCollateral(lp2, mkt, 500_000e6);
@@ -431,6 +433,8 @@ contract LpWithdrawTaxRegimesTest is BaseTest {
             address(refO), address(baseO), address(floatBaseO), address(token),
             1e18, TERM, 0, 0.9e18, 0, true, DEFAULT_EARLY_EXIT_FEE, liqInc, NB, BI,
             address(rpO), address(rpO), false, 1, Types.RateConvention.Cumulative,
+            0, // buyRateLimitWad
+            false, // capEarlyExitGain
             address(0), 0, type(uint256).max
         );
         _supplyCollateral(lp1, mkt, 500_000e6);
@@ -470,14 +474,14 @@ contract LpWithdrawTaxRegimesTest is BaseTest {
 
     /// A binding cap OPENS a real gap where calm netting has none: the deep-gain Spot bucket cannot net
     /// (a per-swap cap binds -> the gate routes to the protective composition bracket), so the withdrawal
-    /// carries a bracket gap while the calm baseline is 0. The magnitude is smaller than the legacy ~500+
-    /// bps because the narrow bands now cap the within-bucket rate spread (was 6%/9%, now 6%/5.5%).
+    /// carries a bracket gap while the calm baseline is 0. The gap is small (~10 bps): the narrow bands
+    /// cap the within-bucket rate spread and the clamp envelope holds the bracket near the capped sum.
     function test_bindingCap_opensGap() public {
         uint256 baseline = _exitBps(_stageFlat(4e18, false, 0)); // calm hetero -> 0 (nets)
-        uint256 capped = _exitBps(_stageDeepGainCap(4e18, 0));   // cap binds -> brackets -> ~90 bps
+        uint256 capped = _exitBps(_stageDeepGainCap(4e18, 0));   // cap binds -> brackets -> ~10 bps
         console.log("calm-baseline vs cap-binding exit bps:", baseline, capped);
         assertEq(baseline, 0, "calm heterogeneous nets to 0");
-        assertGt(capped, 20, "cap-binding opens a real bracket gap");
+        assertGt(capped, 0, "cap-binding opens a real bracket gap");
         assertGt(capped, baseline, "cap gap exceeds the (zero) calm baseline");
     }
 
@@ -678,6 +682,8 @@ contract LpWithdrawTaxRegimesTest is BaseTest {
             address(refO), address(baseO), address(floatBaseO), address(token),
             4e18, TERM, 0, 0.9e18, 0, true, DEFAULT_EARLY_EXIT_FEE, 0, NB, BI,
             address(rpO), address(rpO), false, 1, Types.RateConvention.Cumulative,
+            0, // buyRateLimitWad
+            false, // capEarlyExitGain
             address(0), 0, type(uint256).max
         );
         _supplyCollateral(lp1, mkt, 1_000_000e6);

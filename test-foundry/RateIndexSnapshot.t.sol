@@ -983,35 +983,44 @@ contract RateIndexCumulativeRereadTest is Test {
         harness.update(address(oracle));
     }
 
-    /// @notice Regression: `getIndexAtVirtual` must apply the same uint208 packing
-    ///         as `_appendSnapshot` so an oracle value above type(uint208).max
-    ///         resolves to the same value settle would produce. Unreachable for
-    ///         realistic indices but the equivalence must hold by construction.
-    function test_getIndexAtVirtual_uint208Overflow_matchesSettle() public {
+    /// @notice Regression: the view path and the settle path must agree on an oracle value above
+    ///         the uint208 snapshot bound. They previously agreed by truncating to the same
+    ///         value; they now agree by REFUSING — settle rejects at the producer
+    ///         (`readCumulativeIndex`) and `getIndexAtVirtual` rejects at its packing backstop.
+    ///         The invariant under test is unchanged: a view can never resolve an index the
+    ///         state-changing path would not produce.
+    function test_getIndexAtVirtual_aboveSnapshotBound_matchesSettle() public {
         // Build a normal history first.
         vm.warp(1100);
         oracle.setCumulativeIndex(2e27);
         harness.update(address(oracle));
 
-        // Move to the next block and set the oracle to a value above uint208 max.
-        // Low 208 bits must be non-zero so update()'s `ci == 0` check doesn't fire
-        // after the implicit truncation in _appendSnapshot.
+        // Move to the next block and set the oracle above the uint208 bound.
         vm.warp(1200);
         uint256 hugeIdx = uint256(type(uint208).max) + 0xdeadbeef;
         oracle.setCumulativeIndex(hugeIdx);
 
-        uint256 target = 1150;
+        // Path A — settle refuses the reading.
+        vm.expectRevert(Errors.E731.selector);
+        harness.update(address(oracle));
 
-        // Path A — what settle resolves.
+        // Path B — the view refuses the same value.
+        vm.expectRevert(Errors.E731.selector);
+        harness.getIndexAtVirtual(address(oracle), 1150, 1200, hugeIdx);
+
+        // POSITIVE CONTROL: the parity above is a bound, not a dead path. An in-range value
+        // still resolves on both, and to the same answer.
+        uint256 okIdx = 3e27;
+        oracle.setCumulativeIndex(okIdx);
         uint256 stateSnap = vm.snapshotState();
         harness.update(address(oracle));
-        uint256 expected = harness.getIndexAt(address(oracle), target);
+        uint256 expected = harness.getIndexAt(address(oracle), 1150);
         vm.revertToState(stateSnap);
-
-        // Path B — what the view path resolves.
-        uint256 actual = harness.getIndexAtVirtual(address(oracle), target, 1200, hugeIdx);
-
-        assertEq(actual, expected, "view must match settle for virtualIdx > uint208 max");
+        assertEq(
+            harness.getIndexAtVirtual(address(oracle), 1150, 1200, okIdx),
+            expected,
+            "view still matches settle for an in-range virtualIdx"
+        );
     }
 }
 

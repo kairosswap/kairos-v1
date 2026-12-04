@@ -71,7 +71,7 @@ contract DbgStaleBoxBracketTax is BaseTest {
         (mkt, ) = swapCore.createMarket(
             address(refO), address(baseO), address(floatBaseO), address(token),
             LEV, TERM, 0, 0.9e18, 0, true, DEFAULT_EARLY_EXIT_FEE, 0, NB, BI,
-            address(rpO), address(rpO), false, 1, Types.RateConvention.Cumulative, address(0), 0, type(uint256).max
+            address(rpO), address(rpO), false, 1, Types.RateConvention.Cumulative, 0, false, address(0), 0, type(uint256).max
         );
         _supplyCollateral(lp1, mkt, 500_000e6);
         _supplyCollateral(lp2, mkt, 500_000e6);

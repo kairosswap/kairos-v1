@@ -6,7 +6,7 @@ import { Types } from "../../contracts/interfaces/Types.sol";
 import { Utils } from "../../contracts/lib/Utils.sol";
 import { SwapFormulas } from "../../contracts/lib/SwapFormulas.sol";
 import { Math } from "@openzeppelin/contracts/utils/math/Math.sol";
-import { CumulativeIndexBorrowAave } from "../../contracts/oracles/cumulativeIndex/CumulativeIndexBorrowAave.sol";
+import { CumulativeIndexBorrowAave, IAavePool } from "../../contracts/oracles/cumulativeIndex/CumulativeIndexBorrowAave.sol";
 import { IndexBaseRateV1, RawIndexBaseRateV1 } from "../../contracts/oracles/BaseRateAverageIndex/IndexBaseRateV1.sol";
 import { AaveBaseBorrowRateMinimum } from "../../contracts/oracles/BaseRateAverageIndex/AaveBaseBorrowRateMinimum.sol";
 import { RiskRateOracle } from "../../contracts/oracles/RiskRateOracle.sol";
@@ -21,6 +21,12 @@ contract M19AavePool {
     constructor(uint256 initialIndex) { variableDebtIndex = initialIndex; }
     function setVariableDebtIndex(uint256 newIndex) external { variableDebtIndex = newIndex; }
     function getReserveNormalizedVariableDebt(address) external view returns (uint256) { return variableDebtIndex; }
+    // Nonzero scaled debt keeps the adapter on the projected-index path; the pool is its own debt token.
+    function scaledTotalSupply() external pure returns (uint256) { return 1; }
+    function getReserveData(address) external view returns (IAavePool.ReserveDataLegacy memory r) {
+        r.variableBorrowIndex = uint128(variableDebtIndex);
+        r.variableDebtTokenAddress = address(this);
+    }
 }
 
 contract M19AaveStrategy {
@@ -31,8 +37,12 @@ contract M19AaveStrategy {
 
 contract M19AaveDataProvider {
     address public immutable strategy;
-    constructor(address strategy_) { strategy = strategy_; }
+    address public immutable variableDebtToken;
+    constructor(address strategy_, address variableDebtToken_) { strategy = strategy_; variableDebtToken = variableDebtToken_; }
     function getInterestRateStrategyAddress(address) external view returns (address) { return strategy; }
+    function getReserveTokensAddresses(address) external view returns (address, address, address) {
+        return (address(0), address(0), variableDebtToken);
+    }
 }
 
 /// @notice Test-only control surface. The inherited production implementation is unchanged — this
@@ -139,7 +149,7 @@ contract M19PoolGainSeasoningResolvedTest is BaseTest {
         aavePool = new M19AavePool(_growCc(RAY, SOURCE_RATE, TWAR_WINDOW));
         aaveReference = new CumulativeIndexBorrowAave(address(aavePool), aaveAsset, "Aave V3 USDC variable borrow index");
         M19AaveStrategy strategy = new M19AaveStrategy(0.02e27);
-        aaveFloor = new AaveBaseBorrowRateMinimum(address(new M19AaveDataProvider(address(strategy))), aaveAsset);
+        aaveFloor = new AaveBaseBorrowRateMinimum(address(new M19AaveDataProvider(address(strategy), address(aavePool))), aaveAsset);
 
         // Production base-rate stack: one shared ring (E615), raw floating view over the parent.
         fixedModel = new IndexBaseRateV1(
@@ -180,6 +190,8 @@ contract M19PoolGainSeasoningResolvedTest is BaseTest {
             false,
             1e6,
             Types.RateConvention.Cumulative,
+            0, // buyRateLimitWad
+            false, // capEarlyExitGain
             address(0), // expectedFeeToken
             0, // maxFeeAmount
             type(uint256).max // deadline

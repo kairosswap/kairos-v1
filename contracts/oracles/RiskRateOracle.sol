@@ -2,7 +2,7 @@
 pragma solidity 0.8.34;
 
 import {BaseTimelockedOracle} from "./BaseTimelockedOracle.sol";
-import {IDualSidedPremiumOracle, IOracleMetadata, ITenorRateOracle} from "../interfaces/External.sol";
+import {IDualSidedPremiumOracle, ITenorRateOracle} from "../interfaces/External.sol";
 
 /**
  * @title RiskRateOracle
@@ -141,7 +141,8 @@ contract RiskRateOracle is BaseTimelockedOracle, IDualSidedPremiumOracle {
     /// @dev Wipe every tenor bucket so a forced bound activation leaves the oracle
     ///      in a "no-prior-post" state for both the up and lo sides. The next
     ///      `postRiskPremiums` will skip the delta check (prevUpdatedAt == 0) and
-    ///      land any in-bounds curve in a single transaction.
+    ///      land any in-bounds curve observed after `highestObservedAt` in a single
+    ///      transaction.
     function _resetStoredRates() internal override {
         uint256 len = tenorBuckets.length;
         for (uint256 i = 0; i < len; i++) {

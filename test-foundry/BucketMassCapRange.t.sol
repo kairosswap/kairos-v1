@@ -242,7 +242,8 @@ contract BucketMassCapRange is Test {
     }
 
     function _refTightOver(uint256 oFull, uint256 oFar, uint256 m, uint256 n) internal pure returns (uint256) {
-        uint256 t = Math.mulDiv(m, oFull, n, Math.Rounding.Ceil) + oFar;
+        if (oFar >= oFull) return oFull;
+        uint256 t = oFar + Math.mulDiv(m, oFull - oFar, n, Math.Rounding.Ceil);
         return t < oFull ? t : oFull;
     }
 
@@ -320,17 +321,39 @@ contract BucketMassCapRange is Test {
 
         bool pairSkip = fx.b.memberCount == 2 && _refPairSkip(fx.b);
         if (!a.any || a.m >= fx.b.lpNotional || pairSkip) {
-            return BucketBoundsLib.composeBounds(
+            (expLower, expUpper) = BucketBoundsLib.composeBounds(
                 pnlLo, pnlHi, over, full.capPoolMin, full.capPoolMax, fx.b.memberCount, LIQ_INC,
                 accruedOnly, fx.b.totalBuyerCollateral, fx.b.totalPoolBacking
             );
+        } else {
+            (int256 loT, int256 hiT, uint256 overT, uint256 nle) =
+                _refTightened(fx, a, pnlLo, pnlHi, over, full, accruedOnly);
+            (expLower, expUpper) = BucketBoundsLib.composeMassCapBounds(
+                pnlLo, pnlHi, over, loT, hiT, overT, nle, full.capPoolMin, full.capPoolMax,
+                fx.b.memberCount, LIQ_INC, accruedOnly, fx.b.totalBuyerCollateral, fx.b.totalPoolBacking
+            );
         }
-        (int256 loT, int256 hiT, uint256 overT, uint256 nle) =
-            _refTightened(fx, a, pnlLo, pnlHi, over, full, accruedOnly);
-        return BucketBoundsLib.composeMassCapBounds(
-            pnlLo, pnlHi, over, loT, hiT, overT, nle, full.capPoolMin, full.capPoolMax,
-            fx.b.memberCount, LIQ_INC, accruedOnly, fx.b.totalBuyerCollateral, fx.b.totalPoolBacking
+        return _intersectEnvelope(fx, full, pnlLo, pnlHi, accruedOnly, expLower, expUpper);
+    }
+
+    /// The composed bracket intersected with the clamp envelope of the full-box range.
+    function _intersectEnvelope(
+        Fix memory fx,
+        SwapFormulas.DualResult memory full,
+        int256 pnlLo,
+        int256 pnlHi,
+        bool accruedOnly,
+        int256 lo,
+        int256 hi
+    ) internal pure returns (int256, int256) {
+        (int256 eLo, int256 eHi) = BucketBoundsLib.clampEnvelope(
+            pnlLo, pnlHi, full.capBuyerMin, full.capPoolMin, full.capPoolMax, fx.b.memberCount, LIQ_INC,
+            accruedOnly, fx.b.totalBuyerCollateral, fx.b.totalPoolBacking
         );
+        if (eLo > lo) lo = eLo;
+        if (eHi < hi) hi = eHi;
+        if (lo > hi) lo = hi;
+        return (lo, hi);
     }
 
     function _refTightened(
@@ -354,7 +377,8 @@ contract BucketMassCapRange is Test {
     }
 
     /// A homogeneous cohort's degenerate box admits no strictly-interior threshold — the ref must
-    /// price byte-identically to the plain composeBounds bracket (self-collapse untouched).
+    /// price byte-identically to the plain composeBounds bracket intersected with the clamp
+    /// envelope, with no mass-cap tightening (self-collapse untouched).
     function test_degenerateBox_isPlainBracket() public pure {
         Fix memory fx = _mkFix(7);
         for (uint256 i = 0; i < fx.members.length; i++) {
@@ -369,6 +393,7 @@ contract BucketMassCapRange is Test {
             full.accruedLo, full.accruedHi, full.accGainOvershoot, full.capPoolMin, full.capPoolMax,
             fx.b.memberCount, LIQ_INC, true, fx.b.totalBuyerCollateral, fx.b.totalPoolBacking
         );
+        (expLower, expUpper) = _intersectEnvelope(fx, full, full.accruedLo, full.accruedHi, true, expLower, expUpper);
         (int256 refLower, int256 refUpper) = BucketBoundsRef.bucketPnLBounds(fx.b, _ctx(fx, true));
         assertEq(refLower, expLower, "degenerate box must keep the plain bracket lower");
         assertEq(refUpper, expUpper, "degenerate box must keep the plain bracket upper");

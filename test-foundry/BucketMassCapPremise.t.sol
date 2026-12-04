@@ -456,3 +456,59 @@ contract BucketMassCapPremise is Test {
         assertGe(lower, -SwapFormulas.safeCast(fx.b.totalPoolBacking), "lower breached the backing floor");
     }
 }
+
+/// @notice PROBE (CI-excluded): how far the overshoot change (near share charged only the extra the
+///         full box adds) raises the accrued lower bound on the premise suite's random honest
+///         cohorts, in bps of bucket notional, and how much of the gap to the true member sum
+///         that closes. The old formula is transcribed here for comparison.
+contract DbgMassCapOvershootShift is BucketMassCapPremise {
+    function _oldOver(uint256 oFull, uint256 oFar, uint256 m, uint256 n) internal pure returns (uint256) {
+        uint256 t = Math.mulDiv(m, oFull, n, Math.Rounding.Ceil) + oFar;
+        return t < oFull ? t : oFull;
+    }
+
+    function _lower(Fix memory fx, Fold memory o, uint256 overT) internal pure returns (int256 lo) {
+        (lo,) = BucketBoundsLib.composeMassCapBounds(
+            o.full.accruedLo, o.full.accruedHi, o.full.accGainOvershoot, o.accLoT, o.accHiT, overT, 0,
+            o.full.capPoolMin, o.full.capPoolMax, fx.b.memberCount, 0.05e18, true, fx.b.totalBuyerCollateral,
+            fx.b.totalPoolBacking
+        );
+    }
+
+    function test_dbg_overshootShift() public {
+        uint256 applied;
+        uint256 changed;
+        uint256 maxBpsX100;
+        uint256 sumBpsX100;
+        uint256 maxClosedPct;
+        for (uint256 s = 0; s < 3000; s++) {
+            Fix memory fx = _mkFix(s);
+            Fold memory o = _fold(fx);
+            if (!o.applied) continue;
+            applied++;
+            SwapFormulas.DualResult memory far = _dual(fx, o.a.rcLo, o.a.rcHi, o.a.fcLo, o.a.fcHi);
+            uint256 oldT = _oldOver(o.full.accGainOvershoot, far.accGainOvershoot, o.a.m, fx.b.lpNotional);
+            int256 loNew = _lower(fx, o, o.accOverT);
+            int256 loOld = _lower(fx, o, oldT);
+            if (loNew == loOld) continue;
+            changed++;
+            uint256 d = uint256(loNew - loOld);
+            uint256 bps = d * 1_000_000 / fx.b.lpNotional;
+            sumBpsX100 += bps;
+            if (bps > maxBpsX100) maxBpsX100 = bps;
+            int256 truth;
+            for (uint256 i = 0; i < fx.members.length; i++) {
+                truth += _val(fx, fx.members[i], true);
+            }
+            if (truth > loOld) {
+                uint256 pct = d * 100 / uint256(truth - loOld);
+                if (pct > maxClosedPct) maxClosedPct = pct;
+            }
+        }
+        emit log_named_uint("cohorts with the mass cap applied", applied);
+        emit log_named_uint("  of which the accrued lower moved", changed);
+        emit log_named_decimal_uint("  mean rise, bps of bucket notional", changed == 0 ? 0 : sumBpsX100 / changed, 2);
+        emit log_named_decimal_uint("  max rise, bps of bucket notional", maxBpsX100, 2);
+        emit log_named_uint("  max share of the gap to the true sum closed, %", maxClosedPct);
+    }
+}
