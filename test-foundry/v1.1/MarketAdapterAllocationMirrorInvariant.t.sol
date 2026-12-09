@@ -2,7 +2,7 @@
 pragma solidity 0.8.34;
 
 import "../base/BaseTest.sol";
-import "./handlers/AdapterAllocationHandler.sol";
+import "../handlers/AdapterAllocationHandler.sol";
 import "../../contracts/v1.1/adapters/KairosMarketAdapter.sol";
 import "../mocks/v1.1/MockVaultV2.sol";
 

@@ -41,10 +41,10 @@ KairosSwap has undergone prior security reviews. The reports are published at
 
 | | |
 |---|---|
-| Source commit | `ae6c6e65deb86f207d3af79691eea0f4df5ba46c` |
-| Generated at | `2026-12-09T17:27:16.124Z` |
+| Source commit | `4a24f62c47416ffd883799aac5143575ea12dfe3` |
+| Generated at | `2026-12-09T17:50:15.195Z` |
 | Audit-scope files (listed / pulled in to compile) | 48 / 0 |
-| Test-support files (tests + mocks, **not** audit scope) | 302 |
+| Test-support files (tests + mocks, **not** audit scope) | 296 |
 
 Every **audit-scope** file (`contracts/`) is hash-pinned in [`manifest.json`](./manifest.json)
 (`files[]`) and the table below — these are copied byte-for-byte, so their hashes pin back to the

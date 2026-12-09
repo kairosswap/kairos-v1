@@ -3,10 +3,10 @@ pragma solidity 0.8.34;
 
 import "forge-std/Test.sol";
 import { Math } from "@openzeppelin/contracts/utils/math/Math.sol";
-import "../../../contracts/SwapCore.sol";
-import "../../../contracts/v1.1/adapters/KairosMarketAdapter.sol";
-import "../../mocks/v1.1/MockVaultV2.sol";
-import "../../base/BaseTest.sol";
+import "../../contracts/SwapCore.sol";
+import "../../contracts/v1.1/adapters/KairosMarketAdapter.sol";
+import "../mocks/v1.1/MockVaultV2.sol";
+import "../base/BaseTest.sol";
 
 /// @title AdapterAllocationHandler
 /// @notice Stateful handler driving every path that can move a KairosMarketAdapter's reported

@@ -19,12 +19,6 @@ abstract contract HonestLpBookBase is BaseTest {
     uint256 internal constant SETUP = (1_900_000_000 / uint256(BI)) * uint256(BI);
     uint256 internal constant DAY = 86_400;
 
-    /// @dev The market's geometry: the standard book's above, unless a suite sets its own before `_seed`
-    ///      (LpRoundTripTaxCompoundUsdcBorrow). SETUP is a whole number of 5-day and of 10-day buckets too.
-    uint32 internal term = TERM;
-    uint32 internal bucketInterval = BI;
-    uint32 internal numBuckets = NBUCK;
-
     int256 internal constant FLOAT_RATE = 0.05e18; // starting reference (floating) rate
     int256 internal curFloat; // current floating environment (float-path runs step this)
     uint256 internal notionalAmt = 150_000e6; // per member (steady-state runs shrink it for capacity)
@@ -78,7 +72,7 @@ abstract contract HonestLpBookBase is BaseTest {
         if (conv == Types.RateConvention.Cumulative) fixedO.setCompoundedQuote(true);
         (mkt,) = swapCore.createMarket(
             address(refO), address(fixedO), address(floatO), address(token),
-            leverage, term, 0.01e18, 0.7e18, 0, true, 0, 0.05e18, numBuckets, bucketInterval,
+            leverage, TERM, 0.01e18, 0.7e18, 0, true, 0, 0.05e18, NBUCK, BI,
             address(0), address(0), false, 1,
             conv, 0, false, address(0), type(uint256).max, type(uint256).max
         );
@@ -101,7 +95,7 @@ abstract contract HonestLpBookBase is BaseTest {
         vm.prank(buyer);
         bytes32 id = swapCore.buySwap(mkt, notionalAmt, buyer, type(int256).max, type(uint256).max, type(uint256).max);
         ssIds.push(id);
-        ssExp.push(block.timestamp + term);
+        ssExp.push(block.timestamp + TERM);
     }
 
     /// @dev Settle every matured swap (E415 blocks LP ops while expired-unsettled swaps remain).
@@ -165,13 +159,7 @@ abstract contract HonestLpBookBase is BaseTest {
     }
 
     function _probeAt(uint256 d) internal returns (uint256 mintP, uint256 fairP, uint256 burnP) {
-        return _probeAtOffset(d * DAY);
-    }
-
-    /// @dev The probe at SETUP + `offset` seconds, for books whose cycle is not a whole number of days.
-    function _probeAtOffset(uint256 offset) internal returns (uint256 mintP, uint256 fairP, uint256 burnP) {
-        uint256 d = offset / DAY;
-        vm.warp(SETUP + offset);
+        vm.warp(SETUP + d * DAY);
         _rollNext(); // E413: warp does not advance blocks; separate from the prior probe's withdraw
         swapCore.updateMarketRateIndex(mkt);
         _settleExpired();
@@ -185,7 +173,7 @@ abstract contract HonestLpBookBase is BaseTest {
         uint256 sh = swapCore.getLpPosition(mkt, probe).shares;
         mintP = (PROBE_DEPOSIT * 1e18) / sh;
 
-        vm.warp(SETUP + offset + DAY); // clears the 12h vest window + 1-block lock
+        vm.warp(SETUP + (d + 1) * DAY); // clears the 12h vest window + 1-block lock
         _rollNext();
         swapCore.updateMarketRateIndex(mkt);
         uint256 b0 = token.balanceOf(probe);
