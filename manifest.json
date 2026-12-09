@@ -1,11 +1,11 @@
 {
   "repo": "kairos-protocol-bounty",
-  "sourceRepoCommit": "115485d719dd9705609c32480c3a8103ce77c916",
-  "generatedAt": "2026-12-04T21:02:54.187Z",
+  "sourceRepoCommit": "b9bd5004eaef4d53ed8d41a98117adb1fb9b02fd",
+  "generatedAt": "2026-12-09T15:38:16.307Z",
   "counts": {
-    "listed": 32,
+    "listed": 48,
     "dependencies": 0,
-    "testSupport": 239,
+    "testSupport": 302,
     "docs": 6
   },
   "files": [
@@ -232,6 +232,118 @@
       "nsloc": 163,
       "gitBlobSha": "0f275c39b751d54cb0b875dd0fb6eda8cc0cfea9",
       "sha256": "1c9933f5b44033e9d3eada3d25f3485b56cf2d3dd31309ef96984319afdedbbb"
+    },
+    {
+      "path": "contracts/v1.1/adapters/KairosBuyerAdapter.sol",
+      "source": "listed",
+      "nsloc": 346,
+      "gitBlobSha": "2a4e61aa1387549f7871ec00802e95df35f3aba5",
+      "sha256": "219a2fa5d284a94a66fb175a0c7c263951db53736895c2054b965b612ab39652"
+    },
+    {
+      "path": "contracts/v1.1/adapters/KairosBuyerAdapterFactory.sol",
+      "source": "listed",
+      "nsloc": 65,
+      "gitBlobSha": "b75901919702cf59da57f02a439bb13bc3ff3f55",
+      "sha256": "3a8e9d75c4d9d457c72143838f5d3643ca0bd29042fe1f20380611d02cbe4d10"
+    },
+    {
+      "path": "contracts/v1.1/adapters/KairosMarketAdapter.sol",
+      "source": "listed",
+      "nsloc": 200,
+      "gitBlobSha": "52ab1d97e92d664fbbd54cddf0862e7613396788",
+      "sha256": "eca2029824eff17efed15a1a30410500f1f0f68dce759c98d272c0011c52731c"
+    },
+    {
+      "path": "contracts/v1.1/adapters/KairosMarketAdapterFactory.sol",
+      "source": "listed",
+      "nsloc": 58,
+      "gitBlobSha": "56d4b1854b32911bd6f0b6f825bd9bf4cb9fff8b",
+      "sha256": "a9723b7a306fe321971c5d372d2d60e8141676c4ac38412003e22cd11ad6269a"
+    },
+    {
+      "path": "contracts/v1.1/interfaces/morpho/IAdapter.sol",
+      "source": "listed",
+      "nsloc": 16,
+      "gitBlobSha": "7b75ca6e84b7ff595989f5af877cd0108c5cc0fc",
+      "sha256": "5ba0caf1de59ca7f54ac3ae7e3cb6ccb6f4b84e96618f30daf0bdad1982f0e01"
+    },
+    {
+      "path": "contracts/v1.1/interfaces/morpho/IVaultV2.sol",
+      "source": "listed",
+      "nsloc": 33,
+      "gitBlobSha": "4906fdc6d873350909a04d70398ea0a91bb2de29",
+      "sha256": "cb7537f1971f9e38b2e3bdb451fc79cc80af1c319e640c143e72caf05333ad4f"
+    },
+    {
+      "path": "contracts/v1.1/oracles/BaseRateAverageIndex/MorphoBaseRateV1.sol",
+      "source": "listed",
+      "nsloc": 414,
+      "gitBlobSha": "456600a543608158caa8fa6f15c39938a28a7be3",
+      "sha256": "161648fb0e1166819d929396e9e0ce33d37672eab9abeb241d2977676ec44232"
+    },
+    {
+      "path": "contracts/v1.1/oracles/BaseRateAverageIndex/MorphoSupplyBaseRateV1.sol",
+      "source": "listed",
+      "nsloc": 71,
+      "gitBlobSha": "935647364bc4b1b5505d83e62fe0ce35623d988b",
+      "sha256": "834da78a114e50caa73a190c4fa262b50252751ba51f03334ede7406cab43dd1"
+    },
+    {
+      "path": "contracts/v1.1/oracles/BaseRateAverageIndex/RawMorphoBaseRateV1.sol",
+      "source": "listed",
+      "nsloc": 49,
+      "gitBlobSha": "5a21acb64c76a77fd3eea3681342dfbd2bafff20",
+      "sha256": "dd6a5270bfc4f22d3b66ad99c1ca3d80242285106c2574a55520a73bfdc67992"
+    },
+    {
+      "path": "contracts/v1.1/oracles/cumulativeIndex/AbstractCumulativeIndexMorpho.sol",
+      "source": "listed",
+      "nsloc": 60,
+      "gitBlobSha": "0adb5a631761a20d397a74624c65c7df15f1abd4",
+      "sha256": "feedb77470bb56015604870ceab7a4628ff4632162093c9495b2b9d584842c21"
+    },
+    {
+      "path": "contracts/v1.1/oracles/cumulativeIndex/CumulativeIndexBorrowCompound.sol",
+      "source": "listed",
+      "nsloc": 67,
+      "gitBlobSha": "41475daa490dde73bad05db1c55b013b2956ed48",
+      "sha256": "c7e9932f8cd571a366e864f1c9bb1aead00a4d83380c89e776371f9efe1eb693"
+    },
+    {
+      "path": "contracts/v1.1/oracles/cumulativeIndex/CumulativeIndexBorrowMorpho.sol",
+      "source": "listed",
+      "nsloc": 47,
+      "gitBlobSha": "1b2b602a20c1056c34081199755b33c81c8d6b85",
+      "sha256": "2db689d63714a1790f0a3875dfa2d5e48dfd1fbe0ef8c27be80b50e1368ba29b"
+    },
+    {
+      "path": "contracts/v1.1/oracles/cumulativeIndex/CumulativeIndexSupplyAave.sol",
+      "source": "listed",
+      "nsloc": 50,
+      "gitBlobSha": "c79b44bf6ec3c426a0c4cb6a819a39a337e0be05",
+      "sha256": "264c49840b6b3a86495fcb84e01ae9a3d4df731ab6372fd16fc1ebc45b9502f5"
+    },
+    {
+      "path": "contracts/v1.1/oracles/cumulativeIndex/CumulativeIndexSupplyCompound.sol",
+      "source": "listed",
+      "nsloc": 67,
+      "gitBlobSha": "5d0429b4ac8fab2c64c3a79cd3561a075d11749b",
+      "sha256": "42b2c844dce9b0a55d8ab4279b0f4c766c9f4640494e4be4583e11cd1fe23248"
+    },
+    {
+      "path": "contracts/v1.1/oracles/cumulativeIndex/CumulativeIndexSupplyMorpho.sol",
+      "source": "listed",
+      "nsloc": 102,
+      "gitBlobSha": "42d69681786dfe7c03e9e7b5fc19b498cba8006f",
+      "sha256": "03cb9e6cd15a567d3442460ebe27aada9ec346fd6314bf8c83639f4dbb538e90"
+    },
+    {
+      "path": "contracts/v1.1/oracles/cumulativeIndex/IMorphoSupplyIndexSource.sol",
+      "source": "listed",
+      "nsloc": 5,
+      "gitBlobSha": "0e22ea0f05adc532fa8366ee9003eabb64106e83",
+      "sha256": "5dcead21e3d2cc1916e22379b1a5cbdca4a8843038448799b96579df4fbe7cc1"
     }
   ],
   "testSupportFiles": [
@@ -320,6 +432,9 @@
     "test-foundry/LpProfitVest.t.sol",
     "test-foundry/LpProfitVestSeconds.t.sol",
     "test-foundry/LpRoundTripTaxCeiling.t.sol",
+    "test-foundry/LpRoundTripTaxCompoundUsdcBorrow.t.sol",
+    "test-foundry/LpRoundTripTaxFluidUsdcBorrow.t.sol",
+    "test-foundry/LpRoundTripTaxLidoSteth.t.sol",
     "test-foundry/LpVestDeadlineRatchet.t.sol",
     "test-foundry/LpWithdrawTaxRegimes.t.sol",
     "test-foundry/M15GapMeasurement.t.sol",
@@ -367,6 +482,7 @@
     "test-foundry/RequireMarketSweep.t.sol",
     "test-foundry/RequiredTenorsForOracle.t.sol",
     "test-foundry/RiskPremiumInvalidErrorCode.t.sol",
+    "test-foundry/RiskPremiumUpdateVector.t.sol",
     "test-foundry/RiskRateOracleCadenceL05.t.sol",
     "test-foundry/RiskRateOracleCore.t.sol",
     "test-foundry/RiskRateOracleNegativePremium.t.sol",
@@ -422,7 +538,9 @@
     "test-foundry/base/BaseTest.sol",
     "test-foundry/base/BucketBoundsRef.sol",
     "test-foundry/base/BucketFuzzBase.sol",
+    "test-foundry/base/CompoundUsdcBorrowRows.sol",
     "test-foundry/base/CoreDeployer.sol",
+    "test-foundry/base/FluidUsdcBorrowRows.sol",
     "test-foundry/base/HonestLpBookBase.sol",
     "test-foundry/base/OccupancyBookBase.sol",
     "test-foundry/base/SpotOracleMocks.sol",
@@ -449,12 +567,69 @@
     "test-foundry/mocks/MockMorpho.sol",
     "test-foundry/mocks/MockOracle.sol",
     "test-foundry/mocks/SwapFormulasTestWrapper.sol",
+    "test-foundry/mocks/v1.1/MockVaultV2.sol",
+    "test-foundry/mocks/v1.1/MockVaultV2Factory.sol",
     "test-foundry/stress/AmountScaleStress.t.sol",
     "test-foundry/stress/CountScaleStress.t.sol",
     "test-foundry/stress/DosAtScaleStress.t.sol",
     "test-foundry/stress/ExtremeValueBoundary.t.sol",
     "test-foundry/stress/FullSolvencyInvariant.t.sol",
     "test-foundry/stress/StressTest.t.sol",
+    "test-foundry/v1.1/AdapterFactoryPagination.t.sol",
+    "test-foundry/v1.1/AdapterLiquidationNavReentrancyGuard.t.sol",
+    "test-foundry/v1.1/BaseOraclePokeInvariance.t.sol",
+    "test-foundry/v1.1/BuyerAdapterBatchRemoveSettled.t.sol",
+    "test-foundry/v1.1/BuyerAdapterCloseoutNav.t.sol",
+    "test-foundry/v1.1/BuyerAdapterExpiryNavContinuity.t.sol",
+    "test-foundry/v1.1/BuyerAdapterForceDeallocateSettledPayout.t.sol",
+    "test-foundry/v1.1/BuyerAdapterStaleOracle.t.sol",
+    "test-foundry/v1.1/CumulativeIndexBorrowCompound.t.sol",
+    "test-foundry/v1.1/CumulativeIndexErc165L21.t.sol",
+    "test-foundry/v1.1/CumulativeIndexSupplyAaveFlashLoanGuard.t.sol",
+    "test-foundry/v1.1/CumulativeIndexSupplyCompound.t.sol",
+    "test-foundry/v1.1/ExpiredViewOracleStaleLiveness.t.sol",
+    "test-foundry/v1.1/H01AdapterNavInvariant.t.sol",
+    "test-foundry/v1.1/H01LpAdapterNavInvariant.t.sol",
+    "test-foundry/v1.1/IdlePoolVirtualPriceStaleOracle.t.sol",
+    "test-foundry/v1.1/MarketAdapterAllocateValueLeak.t.sol",
+    "test-foundry/v1.1/MarketAdapterAllocationMirrorInvariant.t.sol",
+    "test-foundry/v1.1/MarketAdapterBoundedPriceForceDeallocate.t.sol",
+    "test-foundry/v1.1/MarketAdapterConservativeNavRefutation.t.sol",
+    "test-foundry/v1.1/MarketAdapterDustHatch.t.sol",
+    "test-foundry/v1.1/MarketAdapterDustZeroMirror.t.sol",
+    "test-foundry/v1.1/MarketAdapterExactAmount.t.sol",
+    "test-foundry/v1.1/MarketAdapterForceDeallocateLeakBoundary.t.sol",
+    "test-foundry/v1.1/MarketAdapterForceDeallocateLeakRealVault.t.sol",
+    "test-foundry/v1.1/MarketAdapterForceDeallocatePenaltyTolerance.t.sol",
+    "test-foundry/v1.1/MarketAdapterLiquidationFloor.t.sol",
+    "test-foundry/v1.1/MarketAdapterLiquidationForceDeallocate.t.sol",
+    "test-foundry/v1.1/MarketAdapterLiquidationVestCapture.t.sol",
+    "test-foundry/v1.1/MarketAdapterOccupancyGasBudget.t.sol",
+    "test-foundry/v1.1/MarketAdapterUncappedNav.t.sol",
+    "test-foundry/v1.1/MarketAdapterVaultDilutionEndToEnd.t.sol",
+    "test-foundry/v1.1/MarketAdapterVestGuard.t.sol",
+    "test-foundry/v1.1/MarketAdapterVestGuardDecimals.t.sol",
+    "test-foundry/v1.1/MarketAdapterVestingReserveNav.t.sol",
+    "test-foundry/v1.1/MarketAdapterWipedPoolGuard.t.sol",
+    "test-foundry/v1.1/MorphoBaseRateCcBlendM05.t.sol",
+    "test-foundry/v1.1/MorphoBaseRateV1.t.sol",
+    "test-foundry/v1.1/MorphoBuyerAdapter.t.sol",
+    "test-foundry/v1.1/MorphoCumulativeIndexValidity.t.sol",
+    "test-foundry/v1.1/MorphoMarketAdapter.t.sol",
+    "test-foundry/v1.1/MorphoRawApyBlendCanonicalJensenFixed.t.sol",
+    "test-foundry/v1.1/MorphoRawApyBlendTransformOrder.t.sol",
+    "test-foundry/v1.1/MorphoReferenceMarketCreation.t.sol",
+    "test-foundry/v1.1/MorphoSupplyBaseRateV1.t.sol",
+    "test-foundry/v1.1/MorphoSupplyRatchet.t.sol",
+    "test-foundry/v1.1/MorphoSupplyTenorBound.t.sol",
+    "test-foundry/v1.1/MorphoTwarLogSpaceInterpolation.t.sol",
+    "test-foundry/v1.1/handlers/AdapterAllocationHandler.sol",
+    "test-foundry/v1.1/zz_POCs/ForceDeallocateAggregateLiquidationGapBypass.t.sol",
+    "test-foundry/v1.1/zz_POCs/H01ForceDeallocateVestingReserve_Resolved.t.sol",
+    "test-foundry/v1.1/zz_POCs/H02ForceDeallocateBoundedPrice_Resolved.t.sol",
+    "test-foundry/v1.1/zz_POCs/L10MorphoIndexEpochReset_Resolved.t.sol",
+    "test-foundry/v1.1/zz_POCs/LiquidationBaseOracleFailClosed_Resolved.t.sol",
+    "test-foundry/v1.1/zz_POCs/M21BuyerAdapterStateMachine.t.sol",
     "test-foundry/viper/OracleBaseTest.sol",
     "test-foundry/viper/OracleBaseTestSmoke.t.sol",
     "test-foundry/viper/PairedLiquidationCollateralAsymmetryH06.t.sol",
@@ -491,8 +666,8 @@
     {
       "path": "contracts/CLAUDE.md",
       "note": "Authoritative architecture reference: file map, lifecycle, invariants & gotchas (agent-oriented)",
-      "gitBlobSha": "fde1760127a06d395e7a6529dabba83039b181a5",
-      "sha256": "9e08a70d090441442c64e77a23742ce3d1c58a7b8b9f9d454e187fbd035f3107"
+      "gitBlobSha": "c588e0590bc1219c1a2fa52b55c299b2ba3a6296",
+      "sha256": "35b5a3062f8d1228e97ddd843027ccc23544a88a29d620ac672bc8a62af297fc"
     },
     {
       "path": "ERROR_CODES.md",
@@ -503,8 +678,8 @@
     {
       "path": "SCOPE_ASSUMPTIONS.md",
       "note": "Audit scope assumptions and known-accepted behaviors",
-      "gitBlobSha": "c3738bdaea6a16f0027faf21b2bb81f80b0d4ccf",
-      "sha256": "f8fff62dd4256dec7ed96520c0bcae34735c6cd96bfb2f68ec2668a76558060b"
+      "gitBlobSha": "2153a074ee020b01f71adb9f55565da62dd3bceb",
+      "sha256": "b113272e8b3035d386cc76ff49c08f9fc17c910717c0d3f257d9a9bf6d8bdf85"
     },
     {
       "path": "test-foundry/README.md",

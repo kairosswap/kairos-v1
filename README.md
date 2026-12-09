@@ -41,10 +41,10 @@ KairosSwap has undergone prior security reviews. The reports are published at
 
 | | |
 |---|---|
-| Source commit | `115485d719dd9705609c32480c3a8103ce77c916` |
-| Generated at | `2026-12-04T21:02:54.187Z` |
-| Audit-scope files (listed / pulled in to compile) | 32 / 0 |
-| Test-support files (tests + mocks, **not** audit scope) | 239 |
+| Source commit | `b9bd5004eaef4d53ed8d41a98117adb1fb9b02fd` |
+| Generated at | `2026-12-09T15:38:16.307Z` |
+| Audit-scope files (listed / pulled in to compile) | 48 / 0 |
+| Test-support files (tests + mocks, **not** audit scope) | 302 |
 
 Every **audit-scope** file (`contracts/`) is hash-pinned in [`manifest.json`](./manifest.json)
 (`files[]`) and the table below — these are copied byte-for-byte, so their hashes pin back to the
@@ -185,3 +185,19 @@ from source by design); it's listed by path in [`manifest.json`](./manifest.json
 | `contracts/oracles/wrappers/UpgradableRateOracle.sol` | listed | 37 | `8317536955e56aa9a9531ccc11ba13f76d7d4f6a` | `406bcd92bd9ca63a…` |
 | `contracts/oracles/wrappers/UpgradableSidedPremiumOracle.sol` | listed | 62 | `263878c133c45b5c277cb538852a901d22606cb9` | `8cbfdbac4dbff41c…` |
 | `contracts/oracles/wrappers/UpgradableTenorRateOracle.sol` | listed | 163 | `0f275c39b751d54cb0b875dd0fb6eda8cc0cfea9` | `1c9933f5b44033e9…` |
+| `contracts/v1.1/adapters/KairosBuyerAdapter.sol` | listed | 346 | `2a4e61aa1387549f7871ec00802e95df35f3aba5` | `219a2fa5d284a94a…` |
+| `contracts/v1.1/adapters/KairosBuyerAdapterFactory.sol` | listed | 65 | `b75901919702cf59da57f02a439bb13bc3ff3f55` | `3a8e9d75c4d9d457…` |
+| `contracts/v1.1/adapters/KairosMarketAdapter.sol` | listed | 200 | `52ab1d97e92d664fbbd54cddf0862e7613396788` | `eca2029824eff17e…` |
+| `contracts/v1.1/adapters/KairosMarketAdapterFactory.sol` | listed | 58 | `56d4b1854b32911bd6f0b6f825bd9bf4cb9fff8b` | `a9723b7a306fe321…` |
+| `contracts/v1.1/interfaces/morpho/IAdapter.sol` | listed | 16 | `7b75ca6e84b7ff595989f5af877cd0108c5cc0fc` | `5ba0caf1de59ca7f…` |
+| `contracts/v1.1/interfaces/morpho/IVaultV2.sol` | listed | 33 | `4906fdc6d873350909a04d70398ea0a91bb2de29` | `cb7537f1971f9e38…` |
+| `contracts/v1.1/oracles/BaseRateAverageIndex/MorphoBaseRateV1.sol` | listed | 414 | `456600a543608158caa8fa6f15c39938a28a7be3` | `161648fb0e116681…` |
+| `contracts/v1.1/oracles/BaseRateAverageIndex/MorphoSupplyBaseRateV1.sol` | listed | 71 | `935647364bc4b1b5505d83e62fe0ce35623d988b` | `834da78a114e50ca…` |
+| `contracts/v1.1/oracles/BaseRateAverageIndex/RawMorphoBaseRateV1.sol` | listed | 49 | `5a21acb64c76a77fd3eea3681342dfbd2bafff20` | `dd6a5270bfc4f22d…` |
+| `contracts/v1.1/oracles/cumulativeIndex/AbstractCumulativeIndexMorpho.sol` | listed | 60 | `0adb5a631761a20d397a74624c65c7df15f1abd4` | `feedb77470bb5601…` |
+| `contracts/v1.1/oracles/cumulativeIndex/CumulativeIndexBorrowCompound.sol` | listed | 67 | `41475daa490dde73bad05db1c55b013b2956ed48` | `c7e9932f8cd571a3…` |
+| `contracts/v1.1/oracles/cumulativeIndex/CumulativeIndexBorrowMorpho.sol` | listed | 47 | `1b2b602a20c1056c34081199755b33c81c8d6b85` | `2db689d63714a179…` |
+| `contracts/v1.1/oracles/cumulativeIndex/CumulativeIndexSupplyAave.sol` | listed | 50 | `c79b44bf6ec3c426a0c4cb6a819a39a337e0be05` | `264c49840b6b3a86…` |
+| `contracts/v1.1/oracles/cumulativeIndex/CumulativeIndexSupplyCompound.sol` | listed | 67 | `5d0429b4ac8fab2c64c3a79cd3561a075d11749b` | `42b2c844dce9b0a5…` |
+| `contracts/v1.1/oracles/cumulativeIndex/CumulativeIndexSupplyMorpho.sol` | listed | 102 | `42d69681786dfe7c03e9e7b5fc19b498cba8006f` | `03cb9e6cd15a567d…` |
+| `contracts/v1.1/oracles/cumulativeIndex/IMorphoSupplyIndexSource.sol` | listed | 5 | `0e22ea0f05adc532fa8366ee9003eabb64106e83` | `5dcead21e3d2cc19…` |

@@ -38,17 +38,21 @@ contracts/
 │   ├── Errors.sol            ← E1xx-E7xx error codes (categorized)
 │   └── Whitelist.sol         ← global role-based whitelist (buyer/LP/creator)
 │
-├── oracles/                  ← reference oracle implementations + adapters (Chainlink, Pyth, cumulativeIndex/, SpotTenorBaseRate: pass-through base rate for spot-reference markets — SpotTenorBaseRate and ChainlinkAdapter are not in bounty scope; the reviewed Chainlink adapter is ChainlinkAdapterV0)
-├── v1.1/                     ← under separate review — OUT of audit/bounty scope (mirrors the layout above)
+├── oracles/                  ← reference oracle implementations + adapters (Chainlink, Pyth, cumulativeIndex/, SpotTenorBaseRate: pass-through base rate for spot-reference markets — SpotTenorBaseRate and ChainlinkAdapter are not in bounty scope, nor is the Lido pair cumulativeIndex/CumulativeIndexLidoStaking + SettlementHighWaterGuard; the reviewed Chainlink adapter is ChainlinkAdapterV0)
+├── v1.1/                     ← Morpho adapters + Morpho/Compound/Aave-supply oracles, reviewed by Guardian — IN audit/bounty scope
+├── v1.2/                     ← not yet reviewed — OUT of audit/bounty scope (mirrors the layout above)
 └── mocks/                    ← test mocks
 ```
 
-> **`contracts/v1.1/`** holds contracts temporarily pulled from audit/bug-bounty scope while a separate
-> review completes; they are still live protocol code. The directory mirrors the tree above
-> (`v1.1/adapters/`, `v1.1/oracles/...`) so files move back by reversing the path prefix. Their Foundry
-> suites live in `test-foundry/v1.1/` and still run normally. Mocks that only v1.1 code uses live in `v1.1/mocks/`
-> (a mock under `contracts/mocks/` is an export root, so one importing v1.1 code would trip the guard). The bounty export excludes both paths and
-> **fails closed** if a shipped file's import graph reaches `contracts/v1.1/` — see `bounty/bounty.config.ts`.
+> **`contracts/v1.1/`** holds the contracts Guardian's updates review covered; they are in audit/bug-bounty
+> scope. Its `v1.1/mocks/` (the Morpho Vault V2 test doubles) ships as test support, relocated to
+> `test-foundry/mocks/v1.1/`, and is not scope.
+>
+> **`contracts/v1.2/`** holds contracts not yet security-reviewed; some are deployed (the Fluid USDC borrow
+> stack). The directory mirrors the tree above (`v1.2/oracles/...`) so files move into scope by changing
+> the path prefix. Their Foundry suites live in `test-foundry/v1.2/` and still run normally. The bounty
+> export excludes both paths and **fails closed** if a shipped file's import graph reaches
+> `contracts/v1.2/` — see `bounty/bounty.config.ts`. A new unreviewed contract goes in `v1.2/`.
 
 ## Core Types ([Types.sol](interfaces/Types.sol))
 
@@ -206,6 +210,7 @@ Anyone can call. `Utils.isSwapLiquidatable` checks if either side's prefunded co
 - **Indices in the `Market` struct comments (`// 0`, `// 1`, …)** are positional indices into the auto-getter tuple, not storage slots. Don't reorder without updating callers that destructure the tuple.
 - **For new tests, prefer Foundry** over Hardhat unless extending an existing Hardhat suite (per project CLAUDE.md).
 - **Cumulative reference rates are NEVER wrapper-fronted** (audit finding). A Cumulative market's `referenceRateOracle` must be the raw first-party adapter (`oracles/cumulativeIndex/*`). `RateIndexLib` keys history on the oracle address and records the adapter's absolute index level, so repointing an upgradable wrapper's downstream would splice two unrelated accumulators under one key — an upward level jump manufactures phantom floating accrual for every open swap, a downward one is clamped and silently freezes accrual — and the wrapper's emergency cutoff would hard-revert every index update (E606) until the settlement-grace fallback terminates the market. Deploy tooling refuses this topology (deploy script 23, `deploy-upgradable-wrapper`, and the `create-markets` guard).
+- **A stepped Cumulative source needs the settlement high-water guard on its ring.** *(Lido stack; not in bounty scope.)* `CumulativeIndexLidoStaking` (wstETH share rate, WAD → RAY) moves once per Lido report and can fall on a negative rebase. `RateIndexLib` clamps to its high-water, so the floating leg then accrues nothing until the rate recovers. `IndexBaseRateV1`'s own rollback guard only knows the peaks its ring recorded, and a ring with multi-day spacing misses daily peaks, so the ring's source is `SettlementHighWaterGuard` over the adapter (invalid while live < `getOracleIndexData(adapter).currentIndex`). The market's `referenceRateOracle` stays the raw adapter (rule above). `deploy-index-base-rate` wires this for the `lido-staking` family; see `tasks/README.md`, "Lido staking stack".
 - **Cumulative reference indexes must stay ≤ 32 × RAY** (not enforced on-chain). The bucket's harmonic entry index is rebuilt from floored `n·RAY/I` terms, which misvalues the float leg by < `memberCount · I/RAY` atoms. Only `NETTING_DUST_PER_MEMBER`'s flat 64 covers that, so the error scales with the absolute index level. Above the limit it over-values BUY_FIXED burns and under-values BUY_FLOATING mints. Aave/Compound V3 (≈1 × RAY) and Morpho share ratios (~1e21) are far inside it. Check any new or replacement Cumulative source against launch checklist item 4 (`docs/launch-checklist-and-audit-scope.md`); `CumulativeIndexScaleEnvelope.t.sol` pins the bound. Don't change the dust floor or the inverse-index encoding without re-running it.
 - **Prefer wrapper-fronted oracles for the base-rate and premium slots** (`oracles/wrappers/BaseUpgradableOracleWrapper`, 3-day downstream timelock). Those slots are rate-valued — no level/path continuity requirement — so governance can repoint a failed feed without distorting settlement of open positions. Tenor wrappers carry an immutable `rateConvention` numeric-domain profile (constructor param); Cumulative-profile wrappers reject negative downstream probes at activation and invalidate negative runtime reads, and the premium wrappers (`UpgradableSidedPremiumOracle`, `UpgradableRateOracle` with `requireNonNegative`) do the same unconditionally/opt-in.
 - **Never push directly to `main` or `dev`** — feature branches + PRs only.

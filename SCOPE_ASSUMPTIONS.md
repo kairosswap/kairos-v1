@@ -12,26 +12,27 @@ This document defines scope assumptions for security analysis of the Kairos prot
 
 **Guiding principle**: These are inputs describing the system's design, not assertions that the system is secure or validated.
 
-### Contracts Out of Scope for This Snapshot (`contracts/v1.1/`)
+### Contracts Out of Scope for This Snapshot (`contracts/v1.2/`)
 
-The contracts below are **out of audit and bug-bounty scope** for this snapshot. They are under a
-separate review that is still in progress and are expected to return to scope once it completes.
-Their source is **not shipped** with this export, and neither are the Foundry suites that target
-them. Parts of this document and `ARCHITECTURE.md` still describe them, because they remain part of
-the live protocol — that context is provided to explain how the in-scope contracts are used, not to
-place these contracts in scope.
+The contracts below are **out of audit and bug-bounty scope** for this snapshot. They have not yet
+been through a security review and are expected to enter scope once one completes. Their source is
+**not shipped** with this export, and neither are the Foundry suites that target them. Parts of this
+document and `ARCHITECTURE.md` may still describe them, because some are deployed — that context is
+provided to explain how the in-scope contracts are used, not to place these contracts in scope.
 
 | Area | Contracts |
 |------|-----------|
-| Morpho Vault adapters | `KairosMarketAdapter`, `KairosMarketAdapterFactory`, `KairosBuyerAdapter`, `KairosBuyerAdapterFactory` |
-| Morpho base rate | `MorphoBaseRateV1`, `RawMorphoBaseRateV1` |
-| Cumulative index oracles | `AbstractCumulativeIndexMorpho`, `CumulativeIndexBorrowMorpho`, `CumulativeIndexSupplyMorpho`, `CumulativeIndexBorrowCompound`, `CumulativeIndexSupplyCompound`, `CumulativeIndexSupplyAave` |
+| Fluid oracles | `CumulativeIndexBorrowFluid`, `FluidKinkRateMaximum`, `IFluidLiquidity` (`interfaces/fluid/`) |
+| Capped base rate | `CappableIndexBaseRateV1`, `CappedIndexBaseRateV1`, `IBaseRateMaximum` |
 | Pricing oracle | `FixedRatePricingOracle` |
-| Morpho Vault V2 interfaces | `IAdapter`, `IVaultV2` (`interfaces/morpho/`), plus the `MockVaultV2` / `MockVaultV2Factory` test doubles that implement them |
 | Oracle wrappers | `UpgradableCumulativeRateOracle` (the `cumulative` wrapper kind was removed from deploy tooling after an audit finding; `BaseUpgradableOracleWrapper` and the rate / tenor / sided wrappers remain in scope) |
 
-`CumulativeIndexBorrowAave`, `AbstractCumulativeIndex`, `IndexBaseRateV1`, and `BaseTimelockedOracle`
-remain **in scope** — the excluded oracles above are siblings or subclasses of them, not replacements.
+`CumulativeIndexBorrowAave`, `AbstractCumulativeIndex`, `IndexBaseRateV1`, `BaseTimelockedOracle`
+and `BaseUpgradableOracleWrapper` remain **in scope** — the excluded contracts above are siblings or
+subclasses of them, not replacements.
+
+The `MockVaultV2` / `MockVaultV2Factory` test doubles for the Morpho Vault V2 interfaces ship under
+`test-foundry/mocks/v1.1/` so the adapter suites run; like every mock, they are not in scope.
 
 ---
 
@@ -103,6 +104,13 @@ Kairos trusts three oracle types to provide accurate rate data:
      - *Supported sources*: borrow indices (Aave V3, Compound V3 and Morpho Blue variable borrow, `k` = 1) are exact under any accrual pattern. Every market in `tasks/prodMarkets.config.ts` references a borrow index.
      - *Why not fixed on-chain*: projecting the single-accrual bound would overcharge every exiting buyer whenever the source accrues normally, which is the expected case.
      - *Operational control*: list a supply-side Cumulative market (Morpho Blue supply in particular) only on an underlying market that accrues frequently. Morpho Blue accrues on every supply, borrow, repay, withdraw and liquidation, so an active market meets this through normal use; where activity can lapse, a keeper calling the source's own accrual function (`Morpho.accrueInterest`) is the backstop. Poking the Kairos index adapter (`CumulativeIndexSupplyMorpho.poke`) checkpoints the Kairos index only and does not accrue the underlying market.
+   - **Stepped staking source (Cumulative convention, `CumulativeIndexLidoStaking`)** *(Lido stack with `SettlementHighWaterGuard`; not in bounty scope)*: the reference is `wstETH.stEthPerToken()` scaled WAD → RAY (about 1.25 × RAY in December 2026, inside the index-scale limit above). Lido's wstETH and its accounting oracle are trusted: the adapter forwards the stored share rate and has no plausibility bound of its own.
+     - *Step timing*: the share rate changes once per Lido oracle report (about every 24h), and the size of the next report can be estimated from public beacon-chain data before it lands. A buyer can therefore enter just before a step and try to exit just after it. This is **not prevented on chain**; it is limited by market parameters (no term below 30 days, the early-exit fee, `capEarlyExitGain`), which are set per market at creation. Market creation is permissionless, so LPs should check these on any market that uses the adapter.
+     - *Settlement interpolation*: the index at a swap's expiry is interpolated between the snapshots around it, so a report that lands between two snapshots is credited in part. The error is bounded by one report step and shrinks with keeper snapshot frequency.
+     - *Negative rebase*: a report with penalties above rewards lowers the share rate. The adapter forwards it; `RateIndexLib` holds the index at its high-water, so the floating leg pays zero (never negative) until the rate passes its previous peak.
+     - *Base-rate guard*: the base-rate ring for this source reads `SettlementHighWaterGuard`, which reports invalid while the live share rate is below the index SwapCore last recorded for the adapter, so no swap is priced at a positive base rate while the floating leg is frozen. This is a deployment property: SwapCore accepts any base-rate oracle, and a ring built directly on the adapter has only `IndexBaseRateV1`'s own rollback guard, which can miss a peak its ring did not record.
+     - *What the guard closes, and for how long*: the guard has no tolerance, so a share rate one wei under the recorded index closes the quote. While it is closed everything SwapCore prices off the base rate reverts (`E611`) on every market that reads this ring: `buySwap`, `exitSwapEarly`, and `supplyCollateral`, `withdrawCollateral`, `getPoolSharePrice` and `getLpValue` on a pool with open swaps. Index updates, liquidation, settlement and an idle pool's LP flows are unaffected. The quote reopens only when the share rate is back at the recorded index, which takes the size of the drop divided by the staking rate (about 16 days per 0.1% at a 2.3% rate), not one report. LPs in a pool with open swaps cannot withdraw for that time unless those swaps settle first; the longest term listed on the ring bounds it. Staking, the permissionless action on the share rate's inputs, mints shares rounded down and so can only raise the rate by dust between reports; any other move down between reports would be a change on Lido's side and closes the quote the same way.
+     - *Coupling to SwapCore*: the guard reads `getOracleIndexData(address)` at the SwapStore address it was deployed with and has no owner or setter. It tracks only that store: a market on another SwapStore that uses this ring is not guarded. A SwapCore logic upgrade must keep that view and its four return values; if the view reverts or returns fewer values the guard reverts or reads invalid, the quote closes as above, and the remedy is a new guard and ring behind the tenor wrappers' 3-day downstream timelock.
 
    - **Update timing (SpotRate / SpotCompoundRate conventions)**: `RateIndexLib.update` applies the rate it reads to the whole interval since that oracle's previous index update, and `updateMarketRateIndex` is permissionless. Whoever updates the index around a change in the reference value therefore decides which value the open interval accrues at. This is **not prevented by SwapCore**; it is closed or bounded by how the reference is fed:
      - *Chainlink references*: a round cannot be checkpointed in the transaction that writes it. The interval between the last index update and a new round accrues at the new round's value, so the error is the rate change over that gap and is bounded by keeper cadence.
