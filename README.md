@@ -41,8 +41,8 @@ KairosSwap has undergone prior security reviews. The reports are published at
 
 | | |
 |---|---|
-| Source commit | `b9bd5004eaef4d53ed8d41a98117adb1fb9b02fd` |
-| Generated at | `2026-12-09T15:38:16.307Z` |
+| Source commit | `ae6c6e65deb86f207d3af79691eea0f4df5ba46c` |
+| Generated at | `2026-12-09T17:27:16.124Z` |
 | Audit-scope files (listed / pulled in to compile) | 48 / 0 |
 | Test-support files (tests + mocks, **not** audit scope) | 302 |
 

@@ -30,6 +30,15 @@ jobs:
       - name: Install dependencies
         run: npm install
 
+      # Mirrors the monorepo's foundry-tests workflow: the ~400-file via-IR compile peaks above the
+      # runner's memory and dies with exit 143. Swap absorbs the peak and is untouched otherwise.
+      - name: Add swap for the via-IR compile
+        run: |
+          sudo fallocate -l 8G /mnt/swapfile
+          sudo chmod 600 /mnt/swapfile
+          sudo mkswap /mnt/swapfile
+          sudo swapon /mnt/swapfile
+
       - name: Build
         run: forge build
 
